@@ -1,11 +1,18 @@
 //! Types shared by sluice's processes: the CLI, the per-sandbox supervisor
 //! and `sluice-guest`.
 //!
-//! The types here describe *state*, not transport. The length-prefixed JSON
-//! framing that carries them over a socket lives with the transport in the
-//! supervisor crate, so this crate stays dependency-free apart from serde.
+//! The types here describe *state*; the length-prefixed JSON framing that
+//! carries them over a socket lives in [`channel`], so this crate depends
+//! only on `serde` and `serde_json`.
 
 use serde::{Deserialize, Serialize};
+
+pub mod channel;
+
+pub use channel::{
+    AgentSpec, GuestMode, LogStream, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, read_frame,
+    write_frame,
+};
 
 /// The state of a sandbox's VM, as the supervisor reports it.
 ///

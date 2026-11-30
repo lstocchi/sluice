@@ -20,8 +20,9 @@ sluice diff demo
 
 This repository currently contains the workspace, configuration,
 sandbox state, secret store, the `new`/`list`/`inspect`/`rm` skeleton,
-the image cache and `preflight`. It builds and is unit-tested, but it does
-not boot a VM yet.
+the image cache, `preflight`, and the guest-side binary (`sluice-guest`)
+with its protocol. It builds and is unit-tested, but it does not boot a
+VM yet: the supervisor and VMM child are still missing.
 
 | Area | State |
 |---|---|
@@ -30,11 +31,13 @@ not boot a VM yet.
 | `new`, `list`, `inspect`, `rm` | implemented (no final snapshot in `rm` yet) |
 | `images list`, `images pull`, `preflight` | implemented |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
-| `sluice-guest`, supervisor, VMM child, snapshots | pending |
+| `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM, not yet launched |
+| supervisor, VMM child, snapshots | pending |
 
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
-[docs/architecture.md](docs/architecture.md).
+[docs/architecture.md](docs/architecture.md); the guest protocol and the
+freeze lease are described in [docs/guest-channel.md](docs/guest-channel.md).
 
 ## Requirements
 

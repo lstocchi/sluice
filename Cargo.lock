@@ -335,6 +335,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sluice-guest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "sluice-proto",
+ "tempfile",
+]
+
+[[package]]
 name = "sluice-proto"
 version = "0.1.0"
 dependencies = [

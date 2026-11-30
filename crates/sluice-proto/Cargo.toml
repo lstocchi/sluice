@@ -9,8 +9,6 @@ description = "Shared types for sluice's CLI, supervisor, and guest channel"
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
 
 [lints]

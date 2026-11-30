@@ -1,9 +1,8 @@
 # Architecture
 
-Sluice is a Rust workspace with one binary crate (`sluice`) and one shared
-types crate (`sluice-proto`). The supervisor and VMM child entry points
-will be added to the same binary, and `sluice-guest` will ship as a
-second binary.
+Sluice is a Rust workspace with two binaries (`sluice`, `sluice-guest`)
+and one shared types crate (`sluice-proto`). The supervisor and VMM child
+entry points will be added to the `sluice` binary.
 
 ## Process model (target, not all built yet)
 
@@ -40,7 +39,8 @@ and tested before the socket exists.
 | `supervisor` | the `SupervisorProbe` boundary |
 | `context` | assembles the real dependencies once per CLI invocation |
 | `commands/*` | `new`, `list`, `inspect`, `rm`, `images list/pull`, `preflight` |
-| `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView` |
+| `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
+| `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, recover boot |
 
 ## Boundaries
 
@@ -54,6 +54,13 @@ without touching the commands.
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
+
+**The guest channel is the only control path.** The guest connects out
+over `AF_VSOCK`, sends `Hello { version, sandbox }`, and validates the
+host's `Welcome` (version, mode, agent command, `/work` paths). Agent
+output and freeze events travel back as framed JSON. The protocol and the
+lease state machine are documented in
+[guest-channel.md](guest-channel.md).
 
 **The image cache is per agent and tag.** `images pull` imports through
 ext4kit, which prefers an image already present in a local Podman or

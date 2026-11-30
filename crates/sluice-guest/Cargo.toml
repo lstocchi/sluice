@@ -1,0 +1,25 @@
+[package]
+name = "sluice-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PID 1 inside a sluice microVM: mounts /work, runs the agent, freezes on request"
+
+[[bin]]
+name = "sluice-guest"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+sluice-proto = { path = "../sluice-proto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
