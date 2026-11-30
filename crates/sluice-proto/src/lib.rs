@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod channel;
+pub mod rpc;
 
 pub use channel::{
     AgentSpec, GuestMode, LogStream, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, read_frame,

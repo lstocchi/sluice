@@ -19,9 +19,10 @@ is a **separate process** because `krun_start_enter` takes over its
 process; its exit code distinguishes power-off (0), reboot (the reset
 code) and a crash (anything else).
 
-Today only the CLI side exists: a `SupervisorProbe` trait
-with an on-disk fake (`LocalProbe`), so `list` and `inspect` can be built
-and tested before the socket exists.
+The supervisor exists: it owns gvproxy, the local socket, the logs and the
+VMM child's exit code. The VMM child itself is still a stub that prints
+the configuration it will build; the libkrun 2.0 binding is the next
+change. `LocalProbe` asks the socket, and falls back to a PID check.
 
 ## Modules
 
@@ -37,9 +38,9 @@ and tested before the socket exists.
 | `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
 | `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
 | `ext4kit` | the `WorkDiskBuilder` and `ImagePuller` boundaries over ext4kit; test fakes |
-| `supervisor` | the `SupervisorProbe` boundary |
+| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child and VMM boundary |
 | `context` | assembles the real dependencies once per CLI invocation |
-| `commands/*` | `new`, `list`, `inspect`, `rm`, `images list/pull`, `preflight` |
+| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `logs`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
 | `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, recover boot |
 
@@ -55,6 +56,13 @@ without touching the commands.
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
+
+**The supervisor owns the children.** `sluice start` spawns a detached
+`__supervisor`; the supervisor writes `gvproxy.yaml`, starts gvproxy, then
+starts a VMM child and classifies its exit code (0 power-off, 75 reboot,
+anything else crash). `sluice stop` is an RPC so a CLI Ctrl-C cannot leave
+children behind. `list`/`inspect` probe the socket with a short timeout.
+See [supervisor.md](supervisor.md).
 
 **Egress is generated, not passed through.** Every `egress` entry is
 validated as a DNS name, lower-cased, escaped and anchored; a leading
@@ -101,8 +109,10 @@ Unix build refuses to store rather than falling back to plaintext.
   prefix. ext4kit refs can remain, but carry a unique label and are
   reported with their deletion commands.
 - **No unsafe outside the OS boundary.** `unsafe` is denied at the
-  workspace level; the DPAPI and `DeviceIoControl` calls are the only
-  exceptions, each with a safety argument.
+  workspace level; DPAPI, `DeviceIoControl`, the Windows process queries
+  and the non-inheriting `CreateProcessW` spawn, and the Unix
+  `setsid`/kill calls are the only exceptions, each with a safety
+  argument.
 - **Preflight distinguishes "not yet" from "broken".** A failure means an
   implemented command cannot work (git, ext4kit, writable state). A piece
   that arrives in a later step (libkrun, gvproxy filter) is a warning

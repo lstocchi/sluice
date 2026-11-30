@@ -1,10 +1,7 @@
-//! The CLI's view of a sandbox's supervisor.
-//!
-//! The real supervisor and its `AF_UNIX` RPC arrive with `start`/`stop`; in
-//! the state-and-lifecycle skeleton a probe only distinguishes "no
-//! supervisor" from "something on disk", so `list` and `inspect` can be
-//! built and tested against a fake.
+//! The per-sandbox supervisor: its socket, RPC, lifecycle and process
+//! boundaries.
 
+use sluice_proto::rpc::Response;
 use sluice_proto::{AgentState, VmState};
 
 use crate::paths::SluiceHome;
@@ -28,9 +25,10 @@ impl<T: SupervisorProbe + ?Sized> SupervisorProbe for std::sync::Arc<T> {
     }
 }
 
-/// The on-disk probe used before RPC exists: a PID file means a supervisor
-/// was started, but nothing has verified it is alive. The real probe checks
-/// the PID against the process start time.
+/// Probes a sandbox by asking its supervisor over the socket; when
+/// nothing answers, a live PID distinguishes a wedged supervisor from a
+/// stopped sandbox. A stale PID file (process gone) reads as stopped, so
+/// `rm` is not blocked by a crash.
 #[derive(Clone, Debug)]
 pub struct LocalProbe {
     home: SluiceHome,
@@ -45,7 +43,16 @@ impl LocalProbe {
 
 impl SupervisorProbe for LocalProbe {
     fn probe(&self, sandbox: &Sandbox) -> Probe {
-        if self.home.supervisor_pid(&sandbox.name).exists() {
+        let socket = self.home.supervisor_socket(&sandbox.name);
+        if let Ok(Response::Status(status)) = client::status(&socket) {
+            return Probe {
+                vm: status.vm,
+                agent: status.agent_state,
+            };
+        }
+        let alive = socket::read_pid(&self.home.supervisor_pid(&sandbox.name))
+            .is_some_and(socket::process_alive);
+        if alive {
             Probe {
                 vm: VmState::Unknown,
                 agent: AgentState::Unknown,
@@ -101,3 +108,9 @@ impl SupervisorProbe for FakeProbe {
         self.probe
     }
 }
+
+pub mod client;
+pub mod network;
+pub mod runtime;
+pub mod socket;
+pub mod vmm;

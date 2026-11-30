@@ -250,10 +250,17 @@ impl SandboxStore {
         Ok(sandboxes)
     }
 
-    /// Removes the sandbox directory recursively.
+    /// Removes the sandbox directory recursively, plus the runtime
+    /// directory that holds its PID file when `$XDG_RUNTIME_DIR` set one.
     pub fn delete(&self, name: &str) -> Result<()> {
         SluiceHome::validate_name(name)?;
         let dir = self.home.sandbox_dir(name);
+        let runtime_dir = self.home.supervisor_dir(name);
+        // Best-effort: it is the sandbox directory itself unless XDG gave
+        // a runtime directory, and a leftover empty directory is harmless.
+        if runtime_dir != dir {
+            let _ = fs::remove_dir_all(&runtime_dir);
+        }
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

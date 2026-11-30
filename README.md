@@ -18,11 +18,12 @@ sluice diff demo
 
 ## Status
 
-This repository currently contains the workspace, configuration,
-sandbox state, secret store, the `new`/`list`/`inspect`/`rm` skeleton,
-the image cache, `preflight`, and the guest-side binary (`sluice-guest`)
-with its protocol. It builds and is unit-tested, but it does not boot a
-VM yet: the supervisor and VMM child are still missing.
+This repository contains the workspace, configuration, sandbox state,
+secret store, the `new`/`list`/`inspect`/`rm` skeleton, the image cache,
+`preflight`, the egress policy, the guest-side binary (`sluice-guest`)
+with its protocol, and the per-sandbox supervisor with
+`start`/`stop`/`logs`. It builds and is unit-tested, but it does not boot
+a VM yet: the libkrun 2.0 VMM child is the next change.
 
 | Area | State |
 |---|---|
@@ -33,13 +34,16 @@ VM yet: the supervisor and VMM child are still missing.
 | egress allowlist policy + gvproxy config | implemented (enforcement is wired by the supervisor, next) |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
 | `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM, not yet launched |
-| supervisor, VMM child, snapshots | pending |
+| supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
+| libkrun 2.0 VMM child | stub: prints its planned configuration and exits |
+| guest channel wiring, snapshots, `diff` | pending |
 
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
 [docs/architecture.md](docs/architecture.md); the guest protocol and the
 freeze lease are described in [docs/guest-channel.md](docs/guest-channel.md),
-and the egress rules in [docs/egress.md](docs/egress.md).
+the egress rules in [docs/egress.md](docs/egress.md), and the supervisor
+lifecycle in [docs/supervisor.md](docs/supervisor.md).
 
 ## Requirements
 
@@ -109,8 +113,11 @@ sluice preflight                          # platform, tools, state
 sluice images pull claude-code            # import into the image cache
 sluice images list
 sluice new demo --agent claude-code --folder C:/src
+sluice start demo                          # needs the libkrun binding (next)
 sluice list
 sluice inspect demo
+sluice logs demo --follow
+sluice stop demo
 sluice rm demo --discard-unsnapshotted     # until the final snapshot lands
 ```
 

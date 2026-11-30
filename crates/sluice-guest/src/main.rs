@@ -49,6 +49,10 @@ fn main() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    eprintln!("sluice-guest is the PID 1 of a Linux microVM; it cannot run on this host");
+    let error = anyhow::anyhow!(
+        "sluice-guest is the PID 1 of a Linux microVM (channel protocol v{}); it cannot run on this host",
+        sluice_proto::PROTOCOL_VERSION
+    );
+    eprintln!("{error:#}");
     ExitCode::FAILURE
 }

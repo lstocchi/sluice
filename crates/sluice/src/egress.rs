@@ -182,7 +182,6 @@ pub struct GvproxyPaths {
 /// The caller writes it beside the sandbox and passes it with
 /// `gvproxy -config <path>`. The empty `nat` and `gatewayVirtualIPs` are
 /// intentional (see the module docs).
-#[allow(dead_code)] // wired by the supervisor in the next change
 pub fn render_config(paths: &GvproxyPaths, policy: &Policy) -> String {
     let mut out = String::new();
     out.push_str("log-level: \"info\"\n");
@@ -212,7 +211,6 @@ pub fn render_config(paths: &GvproxyPaths, policy: &Policy) -> String {
 
 /// A gvproxy endpoint URL for a filesystem path: `unix:///C:/...` on
 /// Windows, `unix:///tmp/...` elsewhere.
-#[allow(dead_code)] // wired by the supervisor in the next change
 #[must_use]
 pub fn unix_url(path: &Path) -> String {
     // Extended-length Windows paths (`\\?\C:\...`, `\\?\UNC\...`) are not

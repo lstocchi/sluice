@@ -78,6 +78,32 @@ pub enum CliCommand {
         discard_unsnapshotted: bool,
     },
 
+    /// Start the sandbox's VM in a detached supervisor.
+    Start {
+        /// Sandbox name.
+        name: String,
+    },
+
+    /// Stop the VM, its network and the supervisor.
+    Stop {
+        /// Sandbox name.
+        name: String,
+    },
+
+    /// Show the console and agent logs.
+    Logs {
+        /// Sandbox name.
+        name: String,
+
+        /// Keep printing appended lines.
+        #[arg(long)]
+        follow: bool,
+
+        /// Show the egress log instead of console and agent output.
+        #[arg(long)]
+        egress: bool,
+    },
+
     /// Manage the cached root disks used by `new`.
     Images {
         #[command(subcommand)]
@@ -86,6 +112,20 @@ pub enum CliCommand {
 
     /// Check the platform, tools and state, and report what is not wired yet.
     Preflight,
+
+    /// Internal: run one sandbox's supervisor.
+    #[command(name = "__supervisor", hide = true)]
+    Supervisor {
+        /// Sandbox name.
+        name: String,
+    },
+
+    /// Internal: run one sandbox's VMM child.
+    #[command(name = "__vmm", hide = true)]
+    Vmm {
+        /// Sandbox name.
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -185,6 +225,30 @@ mod tests {
             } if name == "demo"
         ));
         assert!(Cli::try_parse_from(["sluice", "list"]).is_ok());
+    }
+
+    #[test]
+    fn lifecycle_verbs_and_hidden_entry_points_parse() {
+        let cli = Cli::try_parse_from(["sluice", "start", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Start { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "stop", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Stop { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "logs", "demo", "--follow", "--egress"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Logs {
+                ref name,
+                follow: true,
+                egress: true
+            } if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "__supervisor", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Supervisor { ref name } if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "__vmm", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Vmm { ref name } if name == "demo"));
     }
 
     #[test]

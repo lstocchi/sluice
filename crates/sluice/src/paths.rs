@@ -24,6 +24,9 @@ pub struct SluiceHome {
     state: PathBuf,
     /// `$XDG_RUNTIME_DIR/sluice` when set; the state directory otherwise.
     runtime: Option<PathBuf>,
+    /// The single root `--home`/`$SLUICE_HOME` selected, if any. The
+    /// detached supervisor is spawned with the same value.
+    root: Option<PathBuf>,
 }
 
 /// Device names Windows reserves in every directory, compared against the
@@ -42,8 +45,9 @@ impl SluiceHome {
         Self {
             config: root.clone(),
             cache: root.clone(),
-            state: root,
+            state: root.clone(),
             runtime: None,
+            root: Some(root),
         }
     }
 
@@ -72,7 +76,16 @@ impl SluiceHome {
             cache: xdg_base(&get, "XDG_CACHE_HOME", &legacy),
             state: xdg_base(&get, "XDG_STATE_HOME", &legacy),
             runtime: xdg_path(get("XDG_RUNTIME_DIR")).map(|dir| dir.join("sluice")),
+            root: None,
         }
+    }
+
+    /// The explicit single root, when the layout came from `--home` or
+    /// `$SLUICE_HOME`. The supervisor child is spawned with this value so
+    /// it resolves the same directories as the caller.
+    #[must_use]
+    pub fn root_override(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     #[must_use]
@@ -131,16 +144,78 @@ impl SluiceHome {
         ))
     }
 
-    /// The supervisor's PID file. It lives in the runtime directory when
-    /// XDG provides one, otherwise beside the sandbox.
     #[must_use]
-    pub fn supervisor_pid(&self, name: &str) -> PathBuf {
+    pub fn supervisor_socket(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("supervisor.sock")
+    }
+
+    /// The directory for the supervisor's runtime files. It lives in
+    /// `$XDG_RUNTIME_DIR` when XDG provides one, otherwise it is the
+    /// sandbox directory itself.
+    #[must_use]
+    pub fn supervisor_dir(&self, name: &str) -> PathBuf {
         self.runtime
             .as_ref()
             .unwrap_or(&self.state)
             .join("sandboxes")
             .join(name)
-            .join("supervisor.pid")
+    }
+
+    /// The supervisor's PID file. It lives in the runtime directory when
+    /// XDG provides one, otherwise beside the sandbox.
+    #[must_use]
+    pub fn supervisor_pid(&self, name: &str) -> PathBuf {
+        self.supervisor_dir(name).join("supervisor.pid")
+    }
+
+    #[must_use]
+    pub fn gvproxy_config(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("gvproxy.yaml")
+    }
+
+    #[must_use]
+    pub fn gvproxy_qemu_socket(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("gvproxy.sock")
+    }
+
+    #[must_use]
+    pub fn gvproxy_services_socket(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("gvproxy-services.sock")
+    }
+
+    #[must_use]
+    pub fn logs_dir(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("logs")
+    }
+
+    #[must_use]
+    pub fn gvproxy_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("gvproxy.log")
+    }
+
+    #[must_use]
+    pub fn vmm_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("vmm.log")
+    }
+
+    #[must_use]
+    pub fn supervisor_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("supervisor.log")
+    }
+
+    #[must_use]
+    pub fn console_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("console.log")
+    }
+
+    #[must_use]
+    pub fn agent_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("agent.log")
+    }
+
+    #[must_use]
+    pub fn egress_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("egress.log")
     }
 
     /// Rejects a sandbox name that is not a single, safe path component.
@@ -295,6 +370,24 @@ mod tests {
         assert_eq!(
             sluice.supervisor_pid("demo"),
             legacy.join("sandboxes/demo/supervisor.pid")
+        );
+    }
+
+    #[test]
+    fn only_a_single_root_is_reported_for_the_supervisor_child() {
+        assert_eq!(
+            SluiceHome::new("/state").root_override(),
+            Some(Path::new("/state"))
+        );
+        let temp = TempDir::new().unwrap();
+        let xdg = SluiceHome::layout_from(
+            temp.path(),
+            get_from(vec![("XDG_RUNTIME_DIR", temp.path().join("run"))]),
+        );
+        assert_eq!(xdg.root_override(), None);
+        assert_eq!(
+            xdg.supervisor_pid("demo"),
+            temp.path().join("run/sluice/sandboxes/demo/supervisor.pid")
         );
     }
 

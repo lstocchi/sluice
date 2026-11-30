@@ -79,6 +79,19 @@ fn run() -> Result<()> {
             let report = commands::rm::run(&ctx, &name, discard_unsnapshotted)?;
             println!("{report}");
         }
+        CliCommand::Start { name } => print!("{}", commands::start::run(&ctx, &name)?),
+        CliCommand::Stop { name } => print!("{}", commands::stop::run(&ctx, &name)?),
+        CliCommand::Logs {
+            name,
+            follow,
+            egress,
+        } => {
+            if follow {
+                commands::logs::follow(&ctx, &name, egress)?;
+            } else {
+                print!("{}", commands::logs::run(&ctx, &name, egress)?);
+            }
+        }
         CliCommand::Images { command } => match command {
             ImagesCommand::List => print!("{}", commands::images::list(&ctx)?),
             ImagesCommand::Pull { agent, tag, force } => {
@@ -93,6 +106,8 @@ fn run() -> Result<()> {
                 bail!("preflight found {} failure(s)", report.failures());
             }
         }
+        CliCommand::Supervisor { name } => commands::start::run_supervisor(&ctx, &name)?,
+        CliCommand::Vmm { name } => commands::start::run_vmm(&ctx, &name)?,
     }
     Ok(())
 }

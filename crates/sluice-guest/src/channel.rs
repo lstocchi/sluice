@@ -312,7 +312,9 @@ mod tests {
         assert_eq!(info.agent.command, ["claude"]);
 
         let bytes = output.lock().unwrap().clone();
-        let hello = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+        let hello = read_frame::<Message>(&mut bytes.as_slice())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             hello,
             Message::Hello {

@@ -148,11 +148,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let src = temp.path().join("root.img");
         let dst = temp.path().join("copy.img");
-        write_sample(&src, CHUNK * 4);
+        write_sample(&src, CHUNK * 8);
         sparse_copy(&src, &dst).unwrap();
         let metadata = fs::metadata(&dst).unwrap();
-        // A fully allocated 4 MiB file would use 8192 blocks; the two
-        // non-zero chunks take a small fraction of that.
+        // Three 1 MiB chunks contain non-zero bytes (6144 blocks) out of 8 MiB (16384 blocks).
         assert!(
             metadata.blocks() * 512 < metadata.len() / 2,
             "copy is not sparse: {} blocks for {} bytes",

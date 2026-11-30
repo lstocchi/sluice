@@ -5,6 +5,7 @@
 //! UTF-8 JSON. The length is capped before allocation, so a hostile or
 //! desynchronized peer cannot make the reader reserve arbitrary memory.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -101,7 +102,7 @@ pub enum Message {
 }
 
 /// Writes one frame and flushes it.
-pub fn write_frame(writer: &mut impl Write, message: &Message) -> io::Result<()> {
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, message: &T) -> io::Result<()> {
     let payload = serde_json::to_vec(message)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let length = u32::try_from(payload.len())
@@ -119,7 +120,7 @@ pub fn write_frame(writer: &mut impl Write, message: &Message) -> io::Result<()>
 
 /// Reads one frame. `Ok(None)` means a clean end of stream before a new
 /// frame; a partial header or payload is an error.
-pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Message>> {
+pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<Option<T>> {
     let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
@@ -215,7 +216,9 @@ mod tests {
         for message in samples() {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &message).unwrap();
-            let decoded = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
+            let decoded = read_frame::<Message>(&mut bytes.as_slice())
+                .unwrap()
+                .unwrap();
             assert_eq!(decoded, message);
         }
     }
@@ -229,18 +232,21 @@ mod tests {
         }
         let mut cursor = bytes.as_slice();
         for expected in &messages {
-            assert_eq!(read_frame(&mut cursor).unwrap().as_ref(), Some(expected));
+            assert_eq!(
+                read_frame::<Message>(&mut cursor).unwrap().as_ref(),
+                Some(expected)
+            );
         }
-        assert_eq!(read_frame(&mut cursor).unwrap(), None);
+        assert_eq!(read_frame::<Message>(&mut cursor).unwrap(), None);
         // A clean EOF stays clean on repeated reads.
-        assert_eq!(read_frame(&mut cursor).unwrap(), None);
+        assert_eq!(read_frame::<Message>(&mut cursor).unwrap(), None);
     }
 
     #[test]
     fn an_oversized_length_is_refused_before_allocating() {
         let mut bytes = (MAX_FRAME_LEN + 1).to_be_bytes().to_vec();
         bytes.extend_from_slice(b"{}");
-        let error = read_frame(&mut bytes.as_slice()).unwrap_err();
+        let error = read_frame::<Message>(&mut bytes.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("exceeds"), "{error}");
     }
@@ -249,13 +255,13 @@ mod tests {
     fn a_truncated_payload_is_an_error() {
         let mut bytes = 10u32.to_be_bytes().to_vec();
         bytes.extend_from_slice(b"abc");
-        let error = read_frame(&mut bytes.as_slice()).unwrap_err();
+        let error = read_frame::<Message>(&mut bytes.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
     fn a_truncated_header_is_an_error_not_eof() {
-        let error = read_frame(&mut [0u8, 0].as_slice()).unwrap_err();
+        let error = read_frame::<Message>(&mut [0u8, 0].as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
@@ -264,7 +270,7 @@ mod tests {
         let payload = b"{}";
         let mut bytes = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
         bytes.extend_from_slice(payload);
-        let error = read_frame(&mut bytes.as_slice()).unwrap_err();
+        let error = read_frame::<Message>(&mut bytes.as_slice()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
