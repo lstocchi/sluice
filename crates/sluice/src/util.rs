@@ -1,0 +1,429 @@
+//! Small helpers shared by the state, config and command modules.
+
+use anyhow::{Context as _, Result, bail};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The current time as Unix seconds, saturating at zero for clocks before
+/// the epoch.
+#[must_use]
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Lower-case hexadecimal, as used by git and by ext4kit's sidecar.
+#[must_use]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Normalizes a host path the way ext4kit records it, so the same
+/// directory always serializes to one string: on Windows, `/` separators,
+/// an upper-case drive letter and no `\\?\` prefix; on every platform, no
+/// trailing separator. Elsewhere `\` is a legal filename byte, so none of
+/// the Windows rewriting may run there.
+///
+/// The path must be valid UTF-8. A lossy conversion would silently record
+/// a path that cannot be opened again, so an exotic name is an error.
+pub fn normalize_host_path(path: &Path) -> Result<String> {
+    let mut text = path
+        .to_str()
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))?
+        .to_owned();
+    #[cfg(windows)]
+    {
+        text = text.replace('\\', "/");
+        if let Some(rest) = text
+            .strip_prefix("//?/")
+            .filter(|rest| rest.len() >= 2 && rest.as_bytes()[1] == b':')
+        {
+            text = rest.to_owned();
+        }
+        if text.len() >= 2 && text.as_bytes()[1] == b':' && text.as_bytes()[0].is_ascii_alphabetic()
+        {
+            let drive = text[..1].to_uppercase();
+            text = format!("{drive}{}", &text[1..]);
+        }
+    }
+    while text.len() > 3 && text.ends_with('/') {
+        text.pop();
+    }
+    Ok(text)
+}
+
+/// Rejects an image path that is not absolute and slash-separated, and
+/// returns its normalized form without `.` or `..` components.
+pub fn normalize_image_path(path: &str) -> Result<String> {
+    if !path.starts_with('/') {
+        bail!("image path must be absolute: {path}");
+    }
+    let mut components: Vec<&str> = Vec::new();
+    for component in path.split('/').filter(|part| !part.is_empty()) {
+        match component {
+            "." | ".." => bail!("image path cannot contain '.' or '..': {path}"),
+            other => components.push(other),
+        }
+    }
+    Ok(if components.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", components.join("/"))
+    })
+}
+
+/// Rejects a normalized image target outside `/work`, where the guest
+/// mounts the work disk. Both `new` and `sandbox.toml` validation call
+/// this after [`normalize_image_path`], so a hand-edited state file cannot
+/// map a folder outside the work disk.
+pub fn require_work_target(target: &str) -> Result<()> {
+    if target != "/work" && !target.starts_with("/work/") {
+        bail!("folder target must be inside /work: {target}");
+    }
+    Ok(())
+}
+
+/// Normalizes a credential guest path and requires it to name a file under
+/// `/run/sluice/`, the tmpfs the guest mounts the credentials into. Both
+/// `new` and `sandbox.toml` validation call this, so a hand-edited state
+/// file cannot point a credential somewhere else in the guest.
+pub fn normalize_credential_guest(guest: &str) -> Result<String> {
+    let normalized = normalize_image_path(guest)?;
+    if normalized
+        .strip_prefix("/run/sluice/")
+        .is_none_or(str::is_empty)
+    {
+        bail!("credential guest path must name a file under /run/sluice/: {guest}");
+    }
+    Ok(normalized)
+}
+
+/// Whether one normalized image target is the other or an ancestor of it.
+/// An ancestor is a string prefix followed by `/`; the root is an ancestor
+/// of everything.
+#[must_use]
+pub fn targets_overlap(a: &str, b: &str) -> bool {
+    fn contains(ancestor: &str, path: &str) -> bool {
+        ancestor == "/"
+            || path == ancestor
+            || path
+                .strip_prefix(ancestor)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+    contains(a, b) || contains(b, a)
+}
+
+/// The user's home directory, used for `~` in config paths.
+pub fn user_home() -> Result<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let value: OsString = std::env::var_os(key)
+        .with_context(|| format!("{key} is not set; cannot resolve the home directory"))?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() {
+        bail!("{key} is empty; cannot resolve the home directory");
+    }
+    Ok(path)
+}
+
+/// Expands a leading `~` (or `~/`) using the user's home directory.
+pub fn expand_tilde(input: &str) -> Result<PathBuf> {
+    if input == "~" {
+        return user_home();
+    }
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
+        return Ok(user_home()?.join(rest));
+    }
+    Ok(PathBuf::from(input))
+}
+
+/// Writes `bytes` to `path` through a uniquely named temporary file in the
+/// same directory. On Windows `rename` cannot replace an existing file, so
+/// an old file is removed first; readers can therefore see either the old
+/// or the new contents, never a partial write.
+///
+/// The temporary name carries fresh random bytes and is opened with
+/// `create_new`, so two concurrent writers of the same file never share a
+/// scratch file and cannot truncate each other's half-written contents. A
+/// failed write removes the scratch file instead of leaving it behind.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let (temp, mut file) = create_temp_file(parent, file_name)?;
+
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("cannot write {}", temp.display()));
+    // Close the handle before renaming: Windows refuses to replace a path
+    // while a handle to it is still open.
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::rename(&temp, path) {
+        if path.exists() {
+            if let Err(error) = fs::remove_file(path) {
+                let _ = fs::remove_file(&temp);
+                return Err(error).with_context(|| format!("cannot replace {}", path.display()));
+            }
+            if let Err(error) = fs::rename(&temp, path) {
+                let _ = fs::remove_file(&temp);
+                return Err(error).with_context(|| {
+                    format!("cannot rename {} to {}", temp.display(), path.display())
+                });
+            }
+        } else {
+            let _ = fs::remove_file(&temp);
+            return Err(error).with_context(|| {
+                format!("cannot rename {} to {}", temp.display(), path.display())
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        // The rename is only durable once the directory entry itself is on
+        // disk. Windows flushes the metadata as part of the rename.
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| format!("cannot sync {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Creates a fresh scratch file beside `file_name`, retrying the
+/// vanishingly unlikely name collision instead of truncating an existing
+/// file. The name starts with a dot so a listing hides it while a write is
+/// in flight.
+fn create_temp_file(parent: &Path, file_name: &OsStr) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..16 {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|error| anyhow::anyhow!("cannot read random bytes: {error}"))?;
+        let temp = parent.join(format!(
+            ".{}.{}.tmp",
+            file_name.to_string_lossy(),
+            hex_encode(&random),
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot create {}", temp.display()));
+            }
+        }
+    }
+    bail!(
+        "cannot create a unique temporary file for {}",
+        file_name.to_string_lossy()
+    )
+}
+
+/// Splits `HOST[:/work/PATH]` at the last `:/` that is not a Windows drive
+/// prefix, mirroring ext4kit's `--add` parser. With no target the second
+/// element is `None`; the caller derives the default from the host name.
+#[must_use]
+pub fn split_folder_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec
+        .rfind(":/")
+        .filter(|&index| !is_windows_drive_separator(spec, index))
+    {
+        Some(separator) => (&spec[..separator], Some(&spec[separator + 1..])),
+        None => (spec, None),
+    }
+}
+
+/// Whether `index` is the `:/` of a Windows `C:/` prefix rather than a
+/// host/target separator.
+fn is_windows_drive_separator(value: &str, index: usize) -> bool {
+    // The slice below would underflow; a `:/` at offset zero is never a
+    // drive prefix anyway.
+    if index == 0 {
+        return false;
+    }
+    let Some(&drive) = value.as_bytes().get(index - 1) else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return false;
+    }
+    let prefix = &value[..index - 1];
+    prefix.is_empty() || prefix.ends_with(r"\\?\") || prefix.ends_with("//?/")
+}
+
+/// Renders a MiB count as GiB with one decimal, for CLI output.
+#[must_use]
+pub fn format_mib(mib: u64) -> String {
+    if mib < 1024 {
+        format!("{mib} MiB")
+    } else {
+        // Integer tenths avoid a lossy float cast and keep 2.0 GiB exact.
+        let whole = mib / 1024;
+        let tenth = (mib % 1024) * 10 / 1024;
+        format!("{whole}.{tenth} GiB")
+    }
+}
+
+/// The final path component, normalized for use as an image target.
+pub fn last_component(path: &Path) -> Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("{} has no UTF-8 file name", path.display()))
+}
+
+/// Whether `path` is absolute on this platform. Kept here so path
+/// validation reads the same in every command.
+#[must_use]
+pub fn is_absolute(path: &Path) -> bool {
+    path.is_absolute() && path.components().next().is_some()
+}
+
+/// Rejects a relative host path, so a sandbox never depends on the CLI's
+/// working directory.
+pub fn require_absolute_host(path: &Path) -> Result<()> {
+    if !is_absolute(path) || path.components().any(|part| part == Component::ParentDir) {
+        bail!(
+            "host folder must be an absolute path without '..': {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_is_lower_case_and_padded() {
+        assert_eq!(hex_encode(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+    }
+
+    #[test]
+    fn folder_specs_split_like_ext4kit_add() {
+        assert_eq!(split_folder_spec("/tmp/src"), ("/tmp/src", None));
+        assert_eq!(
+            split_folder_spec("/tmp/src:/work/src"),
+            ("/tmp/src", Some("/work/src"))
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(split_folder_spec("C:/src"), ("C:/src", None));
+            assert_eq!(
+                split_folder_spec("C:/src:/work/src"),
+                ("C:/src", Some("/work/src"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_host_paths_are_refused_instead_of_lossily_rewritten() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
+        assert!(normalize_host_path(&path).is_err());
+    }
+
+    #[test]
+    fn image_paths_normalize_and_reject_parent_components() {
+        assert_eq!(normalize_image_path("/work/src/").unwrap(), "/work/src");
+        assert_eq!(normalize_image_path("/").unwrap(), "/");
+        assert_eq!(normalize_image_path("//work//src").unwrap(), "/work/src");
+        assert!(normalize_image_path("work/src").is_err());
+        assert!(normalize_image_path("/work/../etc").is_err());
+    }
+
+    #[test]
+    fn work_targets_are_confined_to_slash_work() {
+        assert!(require_work_target("/work").is_ok());
+        assert!(require_work_target("/work/src").is_ok());
+        for outside in ["/", "/etc", "/workflow"] {
+            assert!(require_work_target(outside).is_err(), "{outside}");
+        }
+    }
+
+    #[test]
+    fn credential_guests_must_normalize_under_run_sluice() {
+        assert_eq!(
+            normalize_credential_guest("/run/sluice/claude/.credentials.json").unwrap(),
+            "/run/sluice/claude/.credentials.json"
+        );
+        assert_eq!(
+            normalize_credential_guest("//run//sluice//key").unwrap(),
+            "/run/sluice/key"
+        );
+        for bad in [
+            "/run/sluice/../etc/shadow",
+            "/run/sluice/",
+            "/run/sluice",
+            "/etc/passwd",
+        ] {
+            assert!(normalize_credential_guest(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn targets_overlap_covers_the_root_and_component_boundaries() {
+        assert!(targets_overlap("/", "/work/src"));
+        assert!(targets_overlap("/work", "/work/src"));
+        assert!(targets_overlap("/work/a", "/work/a/b"));
+        assert!(!targets_overlap("/work/a", "/work/ab"));
+        assert!(!targets_overlap("/work/a", "/work/b"));
+    }
+
+    #[test]
+    fn atomic_writes_replace_contents_and_leave_no_scratch_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("config.toml");
+        atomic_write(&path, b"one").unwrap();
+        atomic_write(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        let leftovers: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn mib_formatting_switches_at_a_gibibyte() {
+        assert_eq!(format_mib(512), "512 MiB");
+        assert_eq!(format_mib(1024), "1.0 GiB");
+        assert_eq!(format_mib(2048), "2.0 GiB");
+        assert_eq!(format_mib(1536), "1.5 GiB");
+    }
+
+    #[test]
+    fn relative_host_paths_are_refused() {
+        let absolute = std::env::temp_dir().join("sluice-host");
+        assert!(require_absolute_host(&absolute).is_ok());
+        assert!(require_absolute_host(&absolute.join("..")).is_err());
+        assert!(require_absolute_host(Path::new("src")).is_err());
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "sluice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "microVM sandboxes for AI agents, on ext4kit and libkrun"
+default-run = "sluice"
+
+[[bin]]
+name = "sluice"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+sluice-proto = { path = "../sluice-proto" }
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

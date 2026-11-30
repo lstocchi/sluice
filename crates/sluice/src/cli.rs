@@ -1,0 +1,160 @@
+//! The command-line surface. Only the verbs implemented so far are
+//! present.
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+/// microVM sandboxes for AI agents, on ext4kit and libkrun.
+#[derive(Debug, Parser)]
+#[command(name = "sluice", version, about, disable_help_subcommand = true)]
+pub struct Cli {
+    /// Put every state file under DIR. Defaults to `$SLUICE_HOME`, then
+    /// the XDG base directories, falling back to `~/.sluice`.
+    #[arg(long, global = true, value_name = "DIR", env = "SLUICE_HOME")]
+    pub home: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Create a sandbox from folders that live in git repositories.
+    New {
+        /// Sandbox name; unique after sanitizing.
+        name: String,
+
+        /// Agent id from config.toml (for example claude-code).
+        #[arg(long)]
+        agent: String,
+
+        /// Host folder, optionally with its /work target.
+        #[arg(long = "folder", value_name = "HOST[:/work/PATH]")]
+        folders: Vec<String>,
+
+        /// Work-disk size in GiB. Defaults to the folders' size plus
+        /// headroom.
+        #[arg(long = "size", value_name = "GIB")]
+        size_gib: Option<u32>,
+
+        /// Virtual CPUs for the guest.
+        #[arg(long)]
+        cpu: Option<u8>,
+
+        /// Guest memory in MiB.
+        #[arg(long, value_name = "MIB")]
+        mem: Option<u32>,
+
+        /// Inject an environment variable: KEY reads the value from the
+        /// host, KEY=VALUE is accepted with a warning.
+        #[arg(long = "env", value_name = "KEY[=VALUE]")]
+        env: Vec<String>,
+
+        /// Agent image tag to use instead of the configured one.
+        #[arg(long)]
+        agent_tag: Option<String>,
+
+        /// Include gitignored files in the tracked baseline.
+        #[arg(long)]
+        include_ignored: bool,
+    },
+
+    /// List sandboxes with their VM and agent state.
+    List,
+
+    /// Show one sandbox's mapping table and surviving refs.
+    Inspect {
+        /// Sandbox name.
+        name: String,
+    },
+
+    /// Remove a sandbox and print the ext4kit refs that survive.
+    Rm {
+        /// Sandbox name.
+        name: String,
+
+        /// Delete tracked work that was never snapshotted.
+        #[arg(long)]
+        discard_unsnapshotted: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_parses_every_documented_flag() {
+        let cli = Cli::try_parse_from([
+            "sluice",
+            "--home",
+            "/tmp/state",
+            "new",
+            "demo",
+            "--agent",
+            "claude-code",
+            "--folder",
+            "C:/src:/work/src",
+            "--size",
+            "2",
+            "--cpu",
+            "2",
+            "--mem",
+            "1024",
+            "--env",
+            "ANTHROPIC_API_KEY",
+            "--agent-tag",
+            "2",
+            "--include-ignored",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.home.as_deref(),
+            Some(std::path::Path::new("/tmp/state"))
+        );
+        let CliCommand::New {
+            name,
+            agent,
+            folders,
+            size_gib,
+            cpu,
+            mem,
+            env,
+            agent_tag,
+            include_ignored,
+        } = cli.command
+        else {
+            panic!("expected new");
+        };
+        assert_eq!(name, "demo");
+        assert_eq!(agent, "claude-code");
+        assert_eq!(folders, ["C:/src:/work/src"]);
+        assert_eq!(size_gib, Some(2));
+        assert_eq!(cpu, Some(2));
+        assert_eq!(mem, Some(1024));
+        assert_eq!(env, ["ANTHROPIC_API_KEY"]);
+        assert_eq!(agent_tag.as_deref(), Some("2"));
+        assert!(include_ignored);
+    }
+
+    #[test]
+    fn new_requires_an_agent_and_a_name() {
+        assert!(Cli::try_parse_from(["sluice", "new", "demo"]).is_err());
+        assert!(Cli::try_parse_from(["sluice", "new", "--agent", "x"]).is_err());
+    }
+
+    #[test]
+    fn inspect_and_rm_parse() {
+        let cli = Cli::try_parse_from(["sluice", "inspect", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Inspect { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "rm", "demo", "--discard-unsnapshotted"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Rm {
+                ref name,
+                discard_unsnapshotted: true
+            } if name == "demo"
+        ));
+        assert!(Cli::try_parse_from(["sluice", "list"]).is_ok());
+    }
+}

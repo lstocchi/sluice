@@ -1,0 +1,82 @@
+# Architecture
+
+Sluice is a Rust workspace with one binary crate (`sluice`) and one shared
+types crate (`sluice-proto`). The supervisor and VMM child entry points
+will be added to the same binary, and `sluice-guest` will ship as a
+second binary.
+
+## Process model (target, not all built yet)
+
+```
+sluice CLI ──unix socket──▶ supervisor (one per sandbox)
+                              ├── gvproxy child (user-mode NAT + #687 filter)
+                              ├── vsock channel ──▶ sluice-guest (PID 1 in guest)
+                              └── VMM child (libkrun; krun_start_enter never returns)
+```
+
+The CLI never freezes the guest and never owns a snapshot: it sends an
+RPC. A Ctrl-C on the CLI therefore cannot leave `/work` frozen. The VMM
+is a **separate process** because `krun_start_enter` takes over its
+process; its exit code distinguishes power-off (0), reboot (the reset
+code) and a crash (anything else).
+
+Today only the CLI side exists: a `SupervisorProbe` trait
+with an on-disk fake (`LocalProbe`), so `list` and `inspect` can be built
+and tested before the socket exists.
+
+## Modules
+
+| Module | Responsibility |
+|---|---|
+| `cli`, `main` | clap surface and dispatch; commands return printable text |
+| `config` | `config.toml`: agent registry, supervisor defaults, image tag override |
+| `paths` | XDG-aware layout (default `~/.sluice`) and sandbox-name validation |
+| `label` | `<sanitized-name>-<6 hex>` generation with collision retries |
+| `state` | `sandbox.toml` schema, validation, atomic read/write |
+| `secrets` | `SecretStore`; DPAPI on Windows, explicit refusal elsewhere |
+| `disk` | hole-preserving root-disk copies (`FSCTL_SET_SPARSE`/seek) |
+| `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
+| `ext4kit` | the `WorkDiskBuilder` boundary over ext4kit; test fake |
+| `supervisor` | the `SupervisorProbe` boundary |
+| `context` | assembles the real dependencies once per CLI invocation |
+| `commands/*` | `new`, `list`, `inspect`, `rm` |
+| `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView` |
+
+## Boundaries
+
+**ext4kit owns the image and its sidecar.** Sluice never reads either.
+ext4kit is a library dependency: create and snapshot go through
+`ext4kit::tracked`. Until those entry points are available, `new` uses a
+temporary CLI adapter. The `WorkDiskBuilder` trait is the seam that
+switches to the library calls without touching the commands.
+
+**git is read directly by sluice**, but only for repository discovery and
+for listing/deleting `refs/ext4kit/<label>` refs. Review is
+`git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
+
+**Secrets by reference.** `sandbox.toml` stores the environment variable
+name and a secret-store key, never a value. On Windows the value is
+encrypted with DPAPI under the current user and bound to the
+`sluice/v1` entropy, so a copied file is useless to another user or
+tool. Unix backends (keychain/libsecret) are not implemented yet; the
+Unix build refuses to store rather than falling back to plaintext.
+
+## Invariants
+
+- **No host path in the guest.** `new` only imports folders through
+  ext4kit into the work image; nothing is shared with the VMM at runtime.
+- **Folders must be in a git repository**, and every stored host path is
+  absolute and normalized (forward slashes, upper-case drive on Windows)
+  the same way ext4kit records it.
+- **One label per incarnation.** `new` refuses a sanitized-name collision
+  and retries a label that already appears in a sandbox or in any source
+  repository's refs.
+- **State is written last.** `sandbox.toml` appears only after the disks
+  and secrets are in place; an interrupted `new` is cleaned up, and a
+  directory without `sandbox.toml` is skipped by `list`.
+- **Errors clean up.** A failed `new` removes its directory and secret
+  prefix. ext4kit refs can remain, but carry a unique label and are
+  reported with their deletion commands.
+- **No unsafe outside the OS boundary.** `unsafe` is denied at the
+  workspace level; the DPAPI and `DeviceIoControl` calls are the only
+  exceptions, each with a safety argument.
