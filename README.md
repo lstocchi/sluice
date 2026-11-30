@@ -19,16 +19,17 @@ sluice diff demo
 ## Status
 
 This repository currently contains the workspace, configuration,
-sandbox state, secret store and the `new`/`list`/`inspect`/`rm` skeleton.
-It builds and is unit-tested, but it does not boot a VM yet.
+sandbox state, secret store, the `new`/`list`/`inspect`/`rm` skeleton,
+the image cache and `preflight`. It builds and is unit-tested, but it does
+not boot a VM yet.
 
 | Area | State |
 |---|---|
 | Workspace, config, state layout, labels | implemented |
 | DPAPI secret store | implemented on Windows; Unix keychain is pending |
 | `new`, `list`, `inspect`, `rm` | implemented (no final snapshot in `rm` yet) |
-| ext4kit work-disk creation | implemented via ext4kit |
-| Root-image pull, `doctor` | not implemented yet |
+| `images list`, `images pull`, `preflight` | implemented |
+| ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
 | `sluice-guest`, supervisor, VMM child, snapshots | pending |
 
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
@@ -39,14 +40,19 @@ The architecture and the current boundaries are in
 
 - Rust 1.100 (pinned in `rust-toolchain.toml`)
 - [`ext4kit`](https://github.com/redhat-developer/ext4kit), for
-  `sluice new`: until the library's tracked API is available, `new` runs
-  the binary from `PATH` or `SLUICE_EXT4KIT=/path/to/ext4kit`
+  `sluice new` and `sluice images pull`: until the library's tracked API
+  is available, both run the binary from `PATH` or
+  `SLUICE_EXT4KIT=/path/to/ext4kit`
 - git, for repository discovery and the refs printed by `sluice rm`
+- a local Podman or Docker engine is optional: `sluice images pull`
+  imports an image that is already present there without using the
+  network, and otherwise fetches it anonymously from its OCI registry
 
-The agent's OCI image must already be available as a cached root disk
-under `$XDG_CACHE_HOME/sluice/images/` (default `~/.sluice/images/`, or
-`$SLUICE_HOME/images/` when that is set). Image pulling
-(`sluice images pull`) is not implemented yet.
+`sluice images pull` fills the image cache that `new` copies from; it
+prefers an image already present in a local Podman or Docker engine and
+only falls back to the registry. Run `sluice preflight` to see what is
+available. Its warnings name the step that will use each missing piece;
+only failures block the commands that exist today.
 
 ## Build and test
 
@@ -68,7 +74,7 @@ Sluice follows the XDG base directories:
 
 ```
 $XDG_CONFIG_HOME/sluice/config.toml      # agent registry, supervisor defaults
-$XDG_CACHE_HOME/sluice/images/<agent>-<tag>.img  # cached root disks
+$XDG_CACHE_HOME/sluice/images/<agent>-<tag>.img  # cached root disks, imported with `sluice images pull`
 $XDG_CACHE_HOME/sluice/kernels/
 $XDG_STATE_HOME/sluice/sandboxes/<name>/
   sandbox.toml                           # folders, agent, resources, label, secret *references*
@@ -90,6 +96,24 @@ The ext4kit label is `<sanitized-name>-<6 hex>`, generated at `new` and
 recorded in `sandbox.toml`. `rm` leaves the old refs in your repositories,
 so the random suffix is what lets `sluice rm demo && sluice new demo`
 work.
+
+## Usage
+
+```sh
+sluice preflight                          # platform, tools, state
+sluice images pull claude-code            # import into the image cache
+sluice images list
+sluice new demo --agent claude-code --folder C:/src
+sluice list
+sluice inspect demo
+sluice rm demo --discard-unsnapshotted     # until the final snapshot lands
+```
+
+`images pull` imports through ext4kit's `create --from`: an image already
+present in a local Podman or Docker engine is used first, otherwise it is
+fetched anonymously from the OCI registry. An import is written to a
+temporary file and renamed into place: an interrupted pull never leaves a
+half image that `new` would copy.
 
 ## Security model (short version)
 

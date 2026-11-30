@@ -7,9 +7,9 @@ here when its branch is ready for review.
 ## Cross-cutting notes
 
 - **ext4kit is in progress.** ext4kit is imported as a library dependency
-  and its `tracked` create and snapshot APIs are not available yet.
-  Until they are, a temporary CLI adapter behind a trait keeps the
-  commands unchanged.
+  and its `tracked` create, snapshot and OCI import APIs are not available
+  yet. Until they are, a temporary CLI adapter behind `WorkDiskBuilder`
+  and `ImagePuller` keeps the commands unchanged.
 - **libkrun is referenced through `other/krunai`** for the VMM child. The
   child is a separate process because `krun_start_enter` owns its
   process; its exit code distinguishes power-off, reboot and a crash.

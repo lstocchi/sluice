@@ -19,11 +19,12 @@ mod util;
 #[cfg(test)]
 mod test_support;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use std::process::ExitCode;
 
-use crate::cli::{Cli, CliCommand};
+use crate::cli::{Cli, CliCommand, ImagesCommand};
+use crate::commands::images::PullOptions;
 use crate::commands::new::NewOptions;
 use crate::context::Context;
 
@@ -76,6 +77,20 @@ fn run() -> Result<()> {
         } => {
             let report = commands::rm::run(&ctx, &name, discard_unsnapshotted)?;
             println!("{report}");
+        }
+        CliCommand::Images { command } => match command {
+            ImagesCommand::List => print!("{}", commands::images::list(&ctx)?),
+            ImagesCommand::Pull { agent, tag, force } => {
+                let report = commands::images::pull(&ctx, &PullOptions { agent, tag, force })?;
+                print!("{report}");
+            }
+        },
+        CliCommand::Preflight => {
+            let report = commands::preflight::run(&ctx);
+            println!("{report}");
+            if !report.is_healthy() {
+                bail!("preflight found {} failure(s)", report.failures());
+            }
         }
     }
     Ok(())

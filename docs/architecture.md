@@ -36,23 +36,32 @@ and tested before the socket exists.
 | `secrets` | `SecretStore`; DPAPI on Windows, explicit refusal elsewhere |
 | `disk` | hole-preserving root-disk copies (`FSCTL_SET_SPARSE`/seek) |
 | `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
-| `ext4kit` | the `WorkDiskBuilder` boundary over ext4kit; test fake |
+| `ext4kit` | the `WorkDiskBuilder` and `ImagePuller` boundaries over ext4kit; test fakes |
 | `supervisor` | the `SupervisorProbe` boundary |
 | `context` | assembles the real dependencies once per CLI invocation |
-| `commands/*` | `new`, `list`, `inspect`, `rm` |
+| `commands/*` | `new`, `list`, `inspect`, `rm`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView` |
 
 ## Boundaries
 
 **ext4kit owns the image and its sidecar.** Sluice never reads either.
-ext4kit is a library dependency: create and snapshot go through
-`ext4kit::tracked`. Until those entry points are available, `new` uses a
-temporary CLI adapter. The `WorkDiskBuilder` trait is the seam that
-switches to the library calls without touching the commands.
+ext4kit is a library dependency: create, snapshot and OCI import go
+through `ext4kit::tracked`. Until those entry points are available, `new`
+and `images pull` use a temporary CLI adapter. The `WorkDiskBuilder` and
+`ImagePuller` traits are the seams that switch to the library calls
+without touching the commands.
 
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
+
+**The image cache is per agent and tag.** `images pull` imports through
+ext4kit, which prefers an image already present in a local Podman or
+Docker engine and otherwise fetches it from the OCI registry. The import
+goes to a hidden `.<file>.partial` beside the cache and is renamed into
+place, so `new` can never copy a half-imported root disk. The cached file
+is read-only input for the sparse per-sandbox copy; nothing writes back
+to it.
 
 **Secrets by reference.** `sandbox.toml` stores the environment variable
 name and a secret-store key, never a value. On Windows the value is
@@ -80,3 +89,8 @@ Unix build refuses to store rather than falling back to plaintext.
 - **No unsafe outside the OS boundary.** `unsafe` is denied at the
   workspace level; the DPAPI and `DeviceIoControl` calls are the only
   exceptions, each with a safety argument.
+- **Preflight distinguishes "not yet" from "broken".** A failure means an
+  implemented command cannot work (git, ext4kit, writable state). A piece
+  that arrives in a later step (libkrun, gvproxy filter) is a warning
+  naming that step; the hypervisor is left to libkrun, which surfaces it
+  when the VMM child starts.

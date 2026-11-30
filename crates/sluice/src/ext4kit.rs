@@ -83,22 +83,103 @@ impl Ext4kitCli {
     /// Runs `ext4kit create --help` as a preflight, so a missing or broken
     /// ext4kit fails before `new` creates any state.
     fn check_available(&self) -> Result<()> {
-        let output = Command::new(&self.program)
-            .args(["create", "--help"])
+        check_program(&self.program)
+    }
+}
+
+/// The preflight shared by the work-disk builder and the image puller.
+fn check_program(program: &std::path::Path) -> Result<()> {
+    let output = Command::new(program)
+        .args(["create", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "cannot run ext4kit ({}); install it or set SLUICE_EXT4KIT",
+                program.display()
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "{} create --help failed with {}",
+            program.display(),
+            output.status
+        );
+    }
+    Ok(())
+}
+
+/// The image import sluice needs to populate the cache.
+///
+/// Like [`WorkDiskBuilder`], this is a trait so the commands can be tested
+/// without a registry, a container engine or a real image.
+pub trait ImagePuller: Send + Sync {
+    /// A cheap preflight: can the OCI importer run?
+    fn check(&self) -> Result<()>;
+
+    /// Imports `image` into `output`, which must not exist yet.
+    fn pull(&self, image: &str, output: &std::path::Path) -> Result<()>;
+}
+
+impl<T: ImagePuller + ?Sized> ImagePuller for std::sync::Arc<T> {
+    fn check(&self) -> Result<()> {
+        (**self).check()
+    }
+
+    fn pull(&self, image: &str, output: &std::path::Path) -> Result<()> {
+        (**self).pull(image, output)
+    }
+}
+
+/// The transitional CLI adapter for `ext4kit create --from`.
+#[derive(Clone, Debug)]
+pub struct Ext4kitImagePuller {
+    program: PathBuf,
+}
+
+impl Ext4kitImagePuller {
+    #[must_use]
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+
+    /// Uses `$SLUICE_EXT4KIT` when set, otherwise `ext4kit` from `PATH`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let program = std::env::var_os("SLUICE_EXT4KIT")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("ext4kit"), PathBuf::from);
+        Self::new(program)
+    }
+}
+
+impl ImagePuller for Ext4kitImagePuller {
+    fn check(&self) -> Result<()> {
+        check_program(&self.program)
+    }
+
+    fn pull(&self, image: &str, output: &std::path::Path) -> Result<()> {
+        let status = Command::new(&self.program)
+            .arg("create")
+            .arg("--from")
+            .arg(image)
+            .arg(output)
             .stdin(Stdio::null())
-            .output()
+            // The import can take minutes; its progress belongs on the
+            // user's terminal rather than in a buffer.
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
             .with_context(|| {
                 format!(
                     "cannot run ext4kit ({}); install it or set SLUICE_EXT4KIT",
                     self.program.display()
                 )
             })?;
-        if !output.status.success() {
-            bail!(
-                "{} create --help failed with {}",
-                self.program.display(),
-                output.status
-            );
+        if !status.success() {
+            bail!("ext4kit create --from {image} failed with {status}");
         }
         Ok(())
     }
@@ -174,6 +255,58 @@ impl FakeWorkDiskBuilder {
     #[must_use]
     pub fn calls(&self) -> Vec<WorkDiskSpec> {
         self.calls.lock().unwrap().clone()
+    }
+}
+
+/// A puller that records requests and writes a placeholder image.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeImagePuller {
+    pub calls: std::sync::Mutex<Vec<(String, PathBuf)>>,
+    pub fail_with: Option<String>,
+}
+
+#[cfg(test)]
+impl FakeImagePuller {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn failing(message: &str) -> Self {
+        Self {
+            fail_with: Some(message.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn calls(&self) -> Vec<(String, PathBuf)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl ImagePuller for FakeImagePuller {
+    fn check(&self) -> Result<()> {
+        if let Some(message) = &self.fail_with {
+            bail!("{message}");
+        }
+        Ok(())
+    }
+
+    fn pull(&self, image: &str, output: &std::path::Path) -> Result<()> {
+        if let Some(message) = &self.fail_with {
+            bail!("{message}");
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push((image.to_owned(), output.to_path_buf()));
+        std::fs::write(output, b"fake root image")
+            .with_context(|| format!("cannot write {}", output.display()))?;
+        Ok(())
     }
 }
 

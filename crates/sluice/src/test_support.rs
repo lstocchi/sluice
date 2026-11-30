@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use crate::commands::new::{self, NewOptions};
 use crate::config::Config;
 use crate::context::Context;
-use crate::ext4kit::FakeWorkDiskBuilder;
+use crate::ext4kit::{FakeImagePuller, FakeWorkDiskBuilder};
 use crate::paths::SluiceHome;
 use crate::repo::tests::init_repo;
 use crate::secrets::InMemorySecretStore;
@@ -38,6 +38,8 @@ pub struct Fixture {
     pub cache: PathBuf,
     /// The fake backend inside `ctx`, kept to inspect its recorded calls.
     pub ext4kit: Arc<FakeWorkDiskBuilder>,
+    /// The fake image puller inside `ctx`, kept to inspect its recorded calls.
+    pub images: Arc<FakeImagePuller>,
     /// The fake store inside `ctx`, kept to inspect stored values.
     pub secrets: Arc<InMemorySecretStore>,
     pub ctx: Context,
@@ -54,11 +56,13 @@ pub fn fixture() -> Fixture {
     let config = Config::parse(TEST_CONFIG).unwrap();
     let ext4kit = Arc::new(FakeWorkDiskBuilder::new());
     let secrets = Arc::new(InMemorySecretStore::new());
+    let images = Arc::new(FakeImagePuller::new());
     let ctx = Context {
         home: home.clone(),
         config,
         store: SandboxStore::new(home.clone()),
         ext4kit: Box::new(ext4kit.clone()),
+        images: Box::new(images.clone()),
         secrets: Box::new(secrets.clone()),
         supervisor: Box::new(FakeProbe::stopped()),
     };
@@ -68,6 +72,7 @@ pub fn fixture() -> Fixture {
         repo,
         cache,
         ext4kit,
+        images,
         secrets,
         ctx,
     }

@@ -138,8 +138,13 @@ mod tests {
     use crate::repo::tests::{head_sha, set_ref};
     use crate::test_support::{fixture, fixture_with_sandbox, options_for};
     use crate::{
-        commands::new, config::Config, context::Context, ext4kit::FakeWorkDiskBuilder,
-        paths::SluiceHome, secrets::InMemorySecretStore, state::SandboxStore,
+        commands::new,
+        config::Config,
+        context::Context,
+        ext4kit::{FakeImagePuller, FakeWorkDiskBuilder},
+        paths::SluiceHome,
+        secrets::InMemorySecretStore,
+        state::SandboxStore,
         supervisor::FakeProbe,
     };
     use std::sync::Arc;
@@ -286,6 +291,7 @@ mod tests {
             config: Config::parse(crate::test_support::TEST_CONFIG).unwrap(),
             store: SandboxStore::new(home.clone()),
             ext4kit: Box::new(FakeWorkDiskBuilder::new()),
+            images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(secrets.clone()),
             supervisor: Box::new(FakeProbe::stopped()),
         };
@@ -335,6 +341,7 @@ mod tests {
             config: Config::parse(crate::test_support::TEST_CONFIG).unwrap(),
             store: SandboxStore::new(home.clone()),
             ext4kit: Box::new(FakeWorkDiskBuilder::new()),
+            images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(FailingRemovePrefix {
                 inner: inner.clone(),
             }),

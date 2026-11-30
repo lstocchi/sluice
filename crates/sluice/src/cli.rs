@@ -77,6 +77,35 @@ pub enum CliCommand {
         #[arg(long)]
         discard_unsnapshotted: bool,
     },
+
+    /// Manage the cached root disks used by `new`.
+    Images {
+        #[command(subcommand)]
+        command: ImagesCommand,
+    },
+
+    /// Check the platform, tools and state, and report what is not wired yet.
+    Preflight,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImagesCommand {
+    /// List cached root images.
+    List,
+
+    /// Import an agent image into the cache.
+    Pull {
+        /// Agent id from config.toml.
+        agent: String,
+
+        /// Image tag to pull instead of the configured one.
+        #[arg(long)]
+        tag: Option<String>,
+
+        /// Re-import an image that is already cached.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[cfg(test)]
@@ -156,5 +185,43 @@ mod tests {
             } if name == "demo"
         ));
         assert!(Cli::try_parse_from(["sluice", "list"]).is_ok());
+    }
+
+    #[test]
+    fn images_and_preflight_parse() {
+        let cli = Cli::try_parse_from([
+            "sluice",
+            "images",
+            "pull",
+            "claude-code",
+            "--tag",
+            "2",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Images {
+                command: ImagesCommand::Pull {
+                    ref agent,
+                    tag: Some(ref tag),
+                    force: true,
+                }
+            } if agent == "claude-code" && tag == "2"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["sluice", "images", "list"])
+                .unwrap()
+                .command,
+            CliCommand::Images {
+                command: ImagesCommand::List
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["sluice", "preflight"])
+                .unwrap()
+                .command,
+            CliCommand::Preflight
+        ));
     }
 }

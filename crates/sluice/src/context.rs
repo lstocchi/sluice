@@ -5,7 +5,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 use crate::config::Config;
-use crate::ext4kit::{Ext4kitCli, WorkDiskBuilder};
+use crate::ext4kit::{Ext4kitCli, Ext4kitImagePuller, ImagePuller, WorkDiskBuilder};
 use crate::paths::SluiceHome;
 use crate::secrets::{SecretStore, open_store};
 use crate::state::SandboxStore;
@@ -18,6 +18,7 @@ pub struct Context {
     pub config: Config,
     pub store: SandboxStore,
     pub ext4kit: Box<dyn WorkDiskBuilder>,
+    pub images: Box<dyn ImagePuller>,
     pub secrets: Box<dyn SecretStore>,
     pub supervisor: Box<dyn SupervisorProbe>,
 }
@@ -29,6 +30,7 @@ impl Context {
         let config = Config::load(&home)?;
         let store = SandboxStore::new(home.clone());
         let ext4kit = Box::new(Ext4kitCli::from_env());
+        let images = Box::new(Ext4kitImagePuller::from_env());
         let secrets = open_store(&home);
         let supervisor = Box::new(LocalProbe::new(home.clone()));
         Ok(Self {
@@ -36,6 +38,7 @@ impl Context {
             config,
             store,
             ext4kit,
+            images,
             secrets,
             supervisor,
         })

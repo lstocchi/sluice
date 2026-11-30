@@ -170,7 +170,7 @@ fn plan(ctx: &Context, options: &NewOptions) -> Result<Plan> {
         .join(cache_name(&options.agent, &image));
     if !cache.is_file() {
         bail!(
-            "the root image for {} at {} is not cached; run `sluice images pull {}` first",
+            "the root image for {} at {} is not cached; run `sluice images pull {}` first (it imports from a local Podman/Docker image when present)",
             image,
             cache.display(),
             options.agent
@@ -498,7 +498,7 @@ fn estimate_work_size_mib(folders: &[PlannedFolder]) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::context::Context;
-    use crate::ext4kit::FakeWorkDiskBuilder;
+    use crate::ext4kit::{FakeImagePuller, FakeWorkDiskBuilder};
     use crate::paths::SluiceHome;
     use crate::repo::tests::init_repo;
     use crate::secrets::{InMemorySecretStore, SecretStore};
@@ -672,6 +672,7 @@ mod tests {
             config: Config::parse(TEST_CONFIG).unwrap(),
             store: SandboxStore::new(home.clone()),
             ext4kit: Box::new(FakeWorkDiskBuilder::failing("boom")),
+            images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(secrets.clone()),
             supervisor: Box::new(FakeProbe::stopped()),
         };
@@ -695,6 +696,7 @@ mod tests {
             config: Config::parse(TEST_CONFIG).unwrap(),
             store: SandboxStore::new(fixture.home.clone()),
             ext4kit: Box::new(FakeWorkDiskBuilder::new()),
+            images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(FailOnSecondPut {
                 inner: inner.clone(),
                 puts: std::sync::atomic::AtomicUsize::new(0),
