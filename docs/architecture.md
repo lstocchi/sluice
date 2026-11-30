@@ -34,6 +34,7 @@ and tested before the socket exists.
 | `state` | `sandbox.toml` schema, validation, atomic read/write |
 | `secrets` | `SecretStore`; DPAPI on Windows, explicit refusal elsewhere |
 | `disk` | hole-preserving root-disk copies (`FSCTL_SET_SPARSE`/seek) |
+| `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
 | `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
 | `ext4kit` | the `WorkDiskBuilder` and `ImagePuller` boundaries over ext4kit; test fakes |
 | `supervisor` | the `SupervisorProbe` boundary |
@@ -54,6 +55,12 @@ without touching the commands.
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
+
+**Egress is generated, not passed through.** Every `egress` entry is
+validated as a DNS name, lower-cased, escaped and anchored; a leading
+`*.` becomes an explicit subdomain expression. The gvproxy configuration
+carries no host-loopback NAT and no gateway virtual IPs. See
+[egress.md](egress.md).
 
 **The guest channel is the only control path.** The guest connects out
 over `AF_VSOCK`, sends `Hello { version, sandbox }`, and validates the

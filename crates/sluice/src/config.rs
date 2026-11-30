@@ -161,11 +161,11 @@ impl Config {
             {
                 bail!("agents.{id}.command must start with a program");
             }
-            for domain in &agent.egress {
-                if domain.trim().is_empty() || domain.chars().any(char::is_whitespace) {
-                    bail!("agents.{id}.egress contains an empty or whitespace-bearing entry");
-                }
-            }
+            // Validate through the same parser that builds the gvproxy policy,
+            // so an invalid rule is rejected when the config is loaded rather
+            // than only when `preflight` happens to run.
+            crate::egress::Policy::parse(&agent.egress)
+                .with_context(|| format!("agents.{id}.egress"))?;
             if let Some(credentials) = &agent.credentials {
                 if credentials.file.trim().is_empty() {
                     bail!("agents.{id}.credentials.file cannot be empty");

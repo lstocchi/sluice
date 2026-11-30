@@ -121,6 +121,7 @@ pub fn run(ctx: &Context) -> Report {
         ext4kit_check(ctx),
         libkrun_check(),
         gvproxy_check(),
+        egress_check(ctx),
         secrets_check(),
         images_check(ctx),
         sandboxes_check(ctx),
@@ -270,6 +271,35 @@ fn gvproxy_check() -> Check {
     }
 }
 
+fn egress_check(ctx: &Context) -> Check {
+    use crate::egress::Policy;
+    let mut allowed = 0usize;
+    let mut disabled = 0usize;
+    let mut sample: Option<String> = None;
+    for (id, agent) in &ctx.config.agents {
+        match Policy::parse(&agent.egress) {
+            Ok(policy) if policy.is_disabled() => disabled += 1,
+            Ok(policy) => {
+                allowed += policy.patterns().len();
+                if sample.is_none()
+                    && let Some(first) = policy.patterns().first()
+                {
+                    sample = Some(first.source().to_owned());
+                }
+            }
+            Err(error) => {
+                return Check::new("egress", Status::Fail, format!("agents.{id}: {error:#}"));
+            }
+        }
+    }
+    let example = sample.map_or_else(String::new, |source| format!(" (e.g. {source})"));
+    Check::new(
+        "egress",
+        Status::Ok,
+        format!("{allowed} allow pattern(s){example}; {disabled} agent(s) with filtering off"),
+    )
+}
+
 fn secrets_check() -> Check {
     #[cfg(windows)]
     {
@@ -382,6 +412,7 @@ mod tests {
             "ext4kit",
             "libkrun",
             "gvproxy",
+            "egress",
             "secrets",
             "images",
             "sandboxes",

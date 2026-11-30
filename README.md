@@ -30,6 +30,7 @@ VM yet: the supervisor and VMM child are still missing.
 | DPAPI secret store | implemented on Windows; Unix keychain is pending |
 | `new`, `list`, `inspect`, `rm` | implemented (no final snapshot in `rm` yet) |
 | `images list`, `images pull`, `preflight` | implemented |
+| egress allowlist policy + gvproxy config | implemented (enforcement is wired by the supervisor, next) |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
 | `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM, not yet launched |
 | supervisor, VMM child, snapshots | pending |
@@ -37,7 +38,8 @@ VM yet: the supervisor and VMM child are still missing.
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
 [docs/architecture.md](docs/architecture.md); the guest protocol and the
-freeze lease are described in [docs/guest-channel.md](docs/guest-channel.md).
+freeze lease are described in [docs/guest-channel.md](docs/guest-channel.md),
+and the egress rules in [docs/egress.md](docs/egress.md).
 
 ## Requirements
 

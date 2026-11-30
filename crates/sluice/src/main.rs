@@ -7,6 +7,7 @@ mod commands;
 mod config;
 mod context;
 mod disk;
+mod egress;
 mod ext4kit;
 mod label;
 mod paths;

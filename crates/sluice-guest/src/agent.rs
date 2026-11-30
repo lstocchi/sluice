@@ -10,8 +10,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +25,11 @@ const LOG_CHUNK: usize = 16 * 1024;
 pub struct Logs {
     done: mpsc::Receiver<()>,
     pending: usize,
+    /// Set by [`Logs::drain`] once the exit report is about to go out. A
+    /// pump emits each chunk under this lock, so a pipe held open by a
+    /// lingering grandchild cannot inject stale output after `AgentExited`
+    /// or into the next agent run.
+    closed: Arc<Mutex<bool>>,
 }
 
 impl Logs {
@@ -33,7 +37,11 @@ impl Logs {
     #[cfg(test)]
     pub fn empty() -> Self {
         let (_done, done) = mpsc::channel();
-        Self { done, pending: 0 }
+        Self {
+            done,
+            pending: 0,
+            closed: Arc::new(Mutex::new(false)),
+        }
     }
 
     /// Waits up to `grace` for every pump to reach EOF. A grandchild that
@@ -44,13 +52,20 @@ impl Logs {
         while self.pending > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return;
+                break;
             }
             match self.done.recv_timeout(remaining) {
                 Ok(()) => self.pending -= 1,
-                Err(_) => return,
+                Err(_) => break,
             }
         }
+        // Fence off any pump still reading: it checks this flag under the
+        // same lock before emitting, so once this returns no `Log` frame can
+        // follow `AgentExited`.
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 }
 
@@ -100,13 +115,20 @@ where
 
     let log = Arc::new(log);
     let (done, done_rx) = mpsc::channel();
+    let closed = Arc::new(Mutex::new(false));
     let mut pending = 0;
     if let Some(stdout) = child.stdout.take() {
-        spawn_pump(stdout, LogStream::Stdout, log.clone(), done.clone());
+        spawn_pump(
+            stdout,
+            LogStream::Stdout,
+            log.clone(),
+            done.clone(),
+            closed.clone(),
+        );
         pending += 1;
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_pump(stderr, LogStream::Stderr, log, done.clone());
+        spawn_pump(stderr, LogStream::Stderr, log, done.clone(), closed.clone());
         pending += 1;
     }
     // Dropping the original sender lets `recv_timeout` see a disconnect if a
@@ -120,6 +142,7 @@ where
         Logs {
             done: done_rx,
             pending,
+            closed,
         },
     ))
 }
@@ -129,13 +152,24 @@ fn spawn_pump<R: Read + Send + 'static>(
     stream: LogStream,
     log: Arc<impl Fn(LogStream, Vec<u8>) + Send + Sync + 'static>,
     done: mpsc::Sender<()>,
+    closed: Arc<Mutex<bool>>,
 ) {
     thread::spawn(move || {
         let mut buffer = vec![0u8; LOG_CHUNK];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(read) => log(stream, buffer[..read].to_vec()),
+                Ok(read) => {
+                    // Emit under the lock so `Logs::drain` can fence off a
+                    // chunk that would otherwise arrive after the exit report.
+                    let closed = closed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *closed {
+                        break;
+                    }
+                    log(stream, buffer[..read].to_vec());
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     eprintln!("sluice-guest: cannot read agent output: {error}");
