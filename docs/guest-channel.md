@@ -2,8 +2,9 @@
 
 `sluice-guest` is PID 1 of the microVM. It connects out to the supervisor
 over `AF_VSOCK` and speaks a length-prefixed JSON protocol
-(`sluice-proto`). This document records the contract; the supervisor half
-arrives with the VMM child in step 4.
+(`sluice-proto`). This document records the contract; both halves are
+implemented. The supervisor listens on `sandboxes/<name>/guest.sock` and
+libkrun bridges the guest's vsock connection to it.
 
 ## Framing and versioning
 
@@ -102,12 +103,56 @@ and calls `reboot(LINUX_REBOOT_CMD_POWER_OFF)`.
 is not started and no channel is opened; the supervisor learns the
 outcome from the VMM child's exit code.
 
+## Host side
+
+The supervisor binds `guest.sock` before the VMM starts, so a guest that
+connects during boot finds it; the listener's backlog holds the
+connection until the event loop accepts it. Accepted connections are
+numbered and served on their own thread: the handshake happens there,
+then a reader thread forwards `Log`, `AgentStarted`, `AgentExited` and
+`Error` frames while a writer thread carries `PowerOff` (and, once
+snapshots land, `Freeze`/`Thaw`) back.
+
+- **Only a completed `Hello` claims the active slot.** A connection stays
+  pending while it handshakes, so a local probe that connects and stays
+  idle cannot lock the real guest out during boot. While a guest is
+  active, extra connections are refused; after a reboot the VMM exit
+  frees the slot, the supervisor restarts the VMM on the same disks, and
+  the new guest connects to the same listener. Events are tagged with the
+  connection number, so a late frame from a dead channel cannot change
+  the new one's state.
+- **Windows and BSDs inherit non-blocking mode through `accept`** (Linux
+  does not). The supervisor clears it on every accepted socket — the
+  guest channel and the CLI RPC socket — before reading.
+- **Shutdown keeps draining.** When `stop` drops the event consumer, the
+  reader keeps reading and discarding frames until the guest closes, so a
+  flooding agent cannot fill the socket buffer and block its own unmount
+  and power-off. `PowerOff` travels through the writer thread, which does
+  not depend on event delivery.
+- **`Log` frames are routed by stream.** stdout and stderr go to
+  `logs/agent.log`; a `console` stream goes to `logs/console.log`.
+  libkrun's console device also appends the guest console there, and
+  `O_APPEND` keeps the two writers from interleaving partial writes.
+- **The socket is private on Unix.** The sandbox directory is restricted
+  to 0700 before `bind`, so the instant between the umask-created inode
+  and the 0600 chmod is unreachable by other users. Windows AF_UNIX has
+  no explicit ACL here yet.
+
+`Welcome` is built once per supervisor by `GuestSetup::prepare`: the agent
+command, its working directory (the first mapped target), every mapped
+target, and the environment values and credential files from
+`sandbox.toml`. The values are captured at `start`; a reboot replays them
+rather than re-reading the host files or the secret store. A missing
+secret or unreadable credential file fails `sluice start` rather than
+booting a VM the agent cannot authenticate in.
+
 ## Current gap
 
 The transitional `ext4kit create` CLI does not write a volume label, and
-sluice cannot read the filesystem UUID without the ext4kit library API.
-Until that API lands (with `volume_label` and the result UUID), the VMM
-child has no value to put in `sluice.work_label` or `sluice.work_uuid`.
-The guest side is complete and tested; wiring the value is a step-4/5
-item. As a diagnostic, the guest prints every inspected device and its
-label when no match is found.
+does not print the filesystem UUID. The VMM child therefore reads
+`image_uuid` from the ext4kit tracking sidecar and puts it in
+`sluice.work_uuid`; the label is left at the guest's `sluice-work`
+default but never matches. When the ext4kit library's create result
+exposes `fs_uuid` (and `volume_label`), `new` records the value in
+`sandbox.toml` and the sidecar read goes away. As a diagnostic, the guest
+prints every inspected device and its label when no match is found.
