@@ -9,14 +9,25 @@ use std::time::{Duration, Instant};
 
 use crate::context::Context;
 use crate::egress::Policy;
+use crate::supervisor::guest;
 use crate::supervisor::network::GvproxyLauncher;
 use crate::supervisor::runtime::{self, RuntimeConfig};
 use crate::supervisor::vmm::{self, ExternalVmm};
 use crate::supervisor::{client, socket};
 
+/// The VM is `running` only once the guest has mounted its disks and
+/// completed the channel handshake; a cold kernel boot is a few seconds.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Starts a detached supervisor and waits for the VM state to settle.
 pub fn run(ctx: &Context, name: &str) -> Result<String> {
-    ctx.store.load(name)?;
+    let sandbox = ctx.store.load(name)?;
+    // Fail before spawning a supervisor that would boot a VM the agent
+    // cannot authenticate in (a removed credential file, a missing secret
+    // value). The supervisor repeats the preparation for its own boot.
+    let agent = ctx.config.agent(&sandbox.agent)?;
+    guest::GuestSetup::prepare(&sandbox, agent, ctx.secrets.as_ref())
+        .with_context(|| format!("cannot prepare the guest configuration of '{name}'"))?;
     let socket_path = ctx.home.supervisor_socket(name);
     // A socket file can exist for a moment before the supervisor starts
     // answering. Wait briefly rather than spawning a duplicate.
@@ -61,35 +72,39 @@ pub fn run(ctx: &Context, name: &str) -> Result<String> {
     let log = ctx.home.supervisor_log(name);
     socket::spawn_detached(&exe, name, ctx.home.root_override())?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + START_TIMEOUT;
     let mut settled = false;
     loop {
         if let Some(status) = live_status(&socket_path) {
             match status.vm {
-                // Give a VMM that dies immediately (a missing libkrun, a
-                // bad disk) a chance to report its exit before claiming
-                // success; otherwise `start` races the crash.
-                VmState::Running | VmState::Starting if !settled => {
+                // Give a VMM that dies right after the handshake a chance
+                // to report its exit before claiming success.
+                VmState::Running if !settled => {
                     settled = true;
                     std::thread::sleep(Duration::from_millis(300));
                 }
-                VmState::Running | VmState::Starting => {
+                VmState::Running => {
                     return Ok(format!("started sandbox '{name}' ({})\n", status.vm));
                 }
+                VmState::Starting | VmState::Unknown => {}
                 VmState::Crashed => bail!(
                     "sandbox '{name}' started but the VMM crashed; see {}:\n{}",
                     ctx.home.vmm_log(name).display(),
                     tail(&ctx.home.vmm_log(name))
                 ),
-                VmState::Stopped => {
-                    return Ok(format!("sandbox '{name}' started and powered off\n"));
-                }
-                VmState::Unknown => {}
+                VmState::Stopped => bail!(
+                    "sandbox '{name}' powered off before the guest channel connected; see {}:\n{}",
+                    ctx.home.console_log(name).display(),
+                    tail(&ctx.home.console_log(name))
+                ),
             }
         }
         if Instant::now() >= deadline {
             bail!(
-                "the supervisor for '{name}' did not answer within 5 s; see {}:\n{}",
+                "the guest of '{name}' did not connect within {} s; see {}:\n{}\nand {}:\n{}",
+                START_TIMEOUT.as_secs(),
+                ctx.home.console_log(name).display(),
+                tail(&ctx.home.console_log(name)),
                 log.display(),
                 tail(&log)
             );
@@ -105,16 +120,21 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
     let agent = ctx.config.agent(&sandbox.agent)?;
     let policy = Policy::parse(&agent.egress)
         .with_context(|| format!("cannot apply the egress policy of agents.{}", sandbox.agent))?;
+    let guest = std::sync::Arc::new(
+        guest::GuestSetup::prepare(&sandbox, agent, ctx.secrets.as_ref())
+            .context("cannot prepare the guest's boot configuration")?,
+    );
     runtime::serve(RuntimeConfig {
         home: ctx.home.clone(),
         sandbox,
         policy,
+        guest,
         network: Box::new(GvproxyLauncher::from_env()),
         vmm: Box::new(ExternalVmm::from_env()),
     })
 }
 
-/// The hidden `__vmm` entry point: the libkrun binding lands next.
+/// The hidden `__vmm` entry point: boots one sandbox's VM.
 pub fn run_vmm(ctx: &Context, name: &str) -> Result<()> {
     let sandbox = ctx.store.load(name)?;
     vmm::run(&ctx.home, &sandbox)
@@ -149,12 +169,17 @@ mod tests {
     fn start_reports_an_already_running_sandbox() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        let policy = Policy::parse(&fixture.ctx.config.agent("test").unwrap().egress).unwrap();
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let policy = Policy::parse(&agent.egress).unwrap();
+        let guest = Arc::new(
+            guest::GuestSetup::prepare(&sandbox, agent, fixture.ctx.secrets.as_ref()).unwrap(),
+        );
         let socket_path = fixture.home.supervisor_socket("demo");
         let config = RuntimeConfig {
             home: fixture.home.clone(),
             sandbox,
             policy,
+            guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
             vmm: Box::new(FakeVmm::new()),
         };
@@ -166,7 +191,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let text = run(&fixture.ctx, "demo").unwrap();
-        assert!(text.contains("already running"), "{text}");
+        // No guest connects in this test, so the supervisor is still
+        // waiting for the channel handshake.
+        assert!(text.contains("already starting"), "{text}");
         stop::run(&fixture.ctx, "demo").unwrap();
         handle.join().unwrap().unwrap();
     }

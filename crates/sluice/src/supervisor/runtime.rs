@@ -8,18 +8,37 @@
 
 use anyhow::{Context as _, Result, bail};
 use sluice_proto::rpc::{Request, Response};
-use sluice_proto::{AgentState, MappingView, SandboxStatus, VmState, read_frame, write_frame};
+use sluice_proto::{
+    AgentState, LogStream, MappingView, SandboxStatus, VmState, read_frame, write_frame,
+};
 use std::fs;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::Duration;
 
 use crate::egress::Policy;
 use crate::paths::SluiceHome;
 use crate::state::Sandbox;
 
+use super::guest::{self, GuestEvent, GuestLink, GuestSetup};
 use super::network::{NetworkLauncher, NetworkProcess};
 use super::socket::{UnixListener, UnixStream};
 use super::vmm::{self, ExitKind, VmmProcess, VmmRunner};
+
+/// How long the guest gets to stop the agent, unmount `/work` and power
+/// off after a `PowerOff`, before the VMM child is signalled.
+const POWER_OFF_GRACE: Duration = Duration::from_secs(5);
+
+/// Guest events buffered between a connection thread and the event loop.
+/// Bounded so a guest that floods its output applies backpressure through
+/// vsock instead of growing the supervisor's memory without limit.
+const GUEST_EVENT_QUEUE: usize = 256;
+
+/// Unauthenticated connections kept while they run the handshake. A local
+/// probe that connects and stays idle cannot occupy the active slot, and
+/// the cap keeps a local flood from accumulating threads and sockets.
+const MAX_PENDING_GUESTS: usize = 4;
 
 /// How long a `Stop` waits for the VMM child after `SIGTERM`, before
 /// escalating to `SIGKILL`, and then for the kill to take effect.
@@ -30,6 +49,8 @@ pub struct RuntimeConfig {
     pub home: SluiceHome,
     pub sandbox: Sandbox,
     pub policy: Policy,
+    /// The boot configuration and credentials handed to the guest.
+    pub guest: Arc<GuestSetup>,
     pub network: Box<dyn NetworkLauncher>,
     pub vmm: Box<dyn VmmRunner>,
 }
@@ -54,9 +75,52 @@ struct Session<'a> {
     vmm: &'a dyn VmmRunner,
     events: Sender<Option<i32>>,
     exits: &'a Receiver<Option<i32>>,
+    guest_setup: Arc<GuestSetup>,
+    guest_listener: Option<UnixListener>,
+    /// Dropped during shutdown so a connection blocked on a full queue can
+    /// finish instead of holding the guest back.
+    guest_events: Option<Receiver<GuestEvent>>,
+    guest_requests: SyncSender<GuestEvent>,
+    /// The connection that completed `Hello`; only one guest exists.
+    active: Option<GuestLink>,
+    /// Connections whose handshake has not finished yet.
+    pending: Vec<GuestLink>,
+    next_connection: u64,
+    logs: GuestLogs,
     network: Option<Box<dyn NetworkProcess>>,
     state: State,
     process: Option<VmmProcess>,
+}
+
+/// The agent and console logs the guest writes to.
+struct GuestLogs {
+    agent: fs::File,
+    console: fs::File,
+}
+
+impl GuestLogs {
+    fn open(home: &SluiceHome, name: &str) -> Result<Self> {
+        let open = |path: std::path::PathBuf| -> Result<fs::File> {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("cannot open {}", path.display()))
+        };
+        Ok(Self {
+            agent: open(home.agent_log(name))?,
+            console: open(home.console_log(name))?,
+        })
+    }
+
+    fn write(&mut self, stream: LogStream, data: &[u8]) {
+        let file = match stream {
+            LogStream::Console => &mut self.console,
+            LogStream::Stdout | LogStream::Stderr => &mut self.agent,
+        };
+        // `File` is unbuffered: `write_all` is the whole write, no flush.
+        let _ = file.write_all(data);
+    }
 }
 
 /// Runs until a `Stop` request or a fatal socket error.
@@ -65,6 +129,7 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         home,
         sandbox,
         policy,
+        guest,
         network,
         vmm,
     } = config;
@@ -81,12 +146,21 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
     super::socket::remove(&socket_path)?;
     let _ = fs::remove_file(&pid_path);
 
+    // Bound before the VMM starts: the guest connects out as soon as it
+    // has mounted its disks, and the listener's backlog holds it until the
+    // event loop accepts.
+    let guest_listener = super::socket::bind_guest(&home.guest_socket(&name))?;
+    guest_listener
+        .set_nonblocking(true)
+        .context("cannot make the guest channel socket non-blocking")?;
+
     let mut network = network.start(&home, &sandbox, &policy)?;
     let (events, receiver) = mpsc::channel();
     let process = match vmm.start(&home, &sandbox, events.clone()) {
         Ok(process) => process,
         Err(error) => {
             network.stop();
+            let _ = super::socket::remove(&home.guest_socket(&name));
             return Err(error).context("cannot start the VMM child");
         }
     };
@@ -95,6 +169,7 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         Err(error) => {
             process.stop();
             network.stop();
+            let _ = super::socket::remove(&home.guest_socket(&name));
             return Err(error);
         }
     };
@@ -109,6 +184,7 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
     fs::write(&pid_path, format!("{}\n", std::process::id()))
         .with_context(|| format!("cannot write {}", pid_path.display()))?;
 
+    let (guest_requests, guest_events) = mpsc::sync_channel(GUEST_EVENT_QUEUE);
     let mut session = Session {
         home: &home,
         sandbox: &sandbox,
@@ -116,14 +192,19 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         vmm: vmm.as_ref(),
         events,
         exits: &receiver,
+        guest_setup: guest,
+        guest_listener: Some(guest_listener),
+        guest_events: Some(guest_events),
+        guest_requests,
+        active: None,
+        pending: Vec::new(),
+        next_connection: 0,
+        logs: GuestLogs::open(&home, &name)?,
         network: Some(network),
         state: State::STARTING,
         process: Some(process),
     };
-    // Without the guest channel this is as far as the lifecycle can be
-    // confirmed; the libkrun binding and the handshake narrow it to
-    // "running" once the guest answers.
-    session.state.vm = VmState::Running;
+    // The VM stays `starting` until the guest completes the handshake.
 
     let result = event_loop(&listener, &mut session);
     // Also runs on a fatal socket error; a `Stop` already did it and left
@@ -157,12 +238,21 @@ fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> 
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .context("cannot set the request timeout")?;
-                    stream
-                        .set_write_timeout(Some(Duration::from_secs(5)))
-                        .context("cannot set the reply timeout")?;
+                    // A listener in non-blocking mode can hand out
+                    // non-blocking sockets on Windows and BSDs; the request
+                    // handler reads with a timeout, which needs blocking IO.
+                    // A client that reset during accept must not take the
+                    // supervisor (and the VM) down with it.
+                    let configured = stream
+                        .set_nonblocking(false)
+                        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(5))))
+                        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(5))));
+                    if let Err(error) = configured {
+                        eprintln!(
+                            "sluice supervisor: dropping an unusable request socket: {error}"
+                        );
+                        continue;
+                    }
                     let (response, stop) = handle_connection(&mut stream, session);
                     if stop {
                         // Stop the children and remove the PID file and
@@ -180,6 +270,10 @@ fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> 
                 Err(error) => return Err(error).context("cannot accept a supervisor connection"),
             }
         }
+        // Drain first, so a channel that just closed frees the slot a
+        // rebooted guest connects to.
+        session.drain_guest_events();
+        session.accept_guest();
         let event = session.exits.recv_timeout(Duration::from_millis(50));
         match event {
             Ok(code) => session.on_vmm_exit(code),
@@ -235,6 +329,132 @@ impl Session<'_> {
         }
     }
 
+    /// Accepts every pending guest connection. A connection only becomes
+    /// `active` once its handshake completes, so a local probe that
+    /// connects and stays idle cannot lock the real guest out during boot.
+    /// While a guest is active, new connections are refused outright: only
+    /// one exists, and dropping a healthy link would shut it down.
+    fn accept_guest(&mut self) {
+        loop {
+            let Some(listener) = self.guest_listener.as_ref() else {
+                return;
+            };
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if self.active.is_some() {
+                        eprintln!(
+                            "sluice supervisor: refusing an extra guest connection; one is already active"
+                        );
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    if self.pending.len() >= MAX_PENDING_GUESTS {
+                        eprintln!(
+                            "sluice supervisor: refusing a guest connection; too many unauthenticated connections"
+                        );
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    let connection = self.next_connection;
+                    self.next_connection += 1;
+                    self.pending.push(guest::serve(
+                        connection,
+                        stream,
+                        self.guest_setup.clone(),
+                        self.guest_requests.clone(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) => {
+                    eprintln!("sluice supervisor: cannot accept a guest connection: {error}");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn drain_guest_events(&mut self) {
+        loop {
+            let next = match self.guest_events.as_ref() {
+                Some(events) => events.try_recv(),
+                None => return,
+            };
+            match next {
+                Ok(event) => self.on_guest_event(event),
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn current_connection(&self, connection: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|guest| guest.connection() == connection)
+    }
+
+    fn on_guest_event(&mut self, event: GuestEvent) {
+        match event {
+            GuestEvent::Ready { connection } => self.promote(connection),
+            GuestEvent::Closed { connection } => self.closed(connection),
+            GuestEvent::AgentStarted { connection, .. } if self.current_connection(connection) => {
+                self.state.agent = AgentState::Running;
+            }
+            GuestEvent::AgentExited { connection, code } if self.current_connection(connection) => {
+                self.state.agent = AgentState::Exited { code };
+            }
+            GuestEvent::Log {
+                connection,
+                stream,
+                data,
+            } if self.current_connection(connection) => self.logs.write(stream, &data),
+            GuestEvent::Warning {
+                connection,
+                message,
+            } => {
+                eprintln!("sluice supervisor: guest channel {connection}: {message}");
+            }
+            // An event from a connection the supervisor has not promoted
+            // (or no longer owns).
+            _ => {}
+        }
+    }
+
+    /// A completed handshake claims the active slot; a second authenticated
+    /// connection is refused.
+    fn promote(&mut self, connection: u64) {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|guest| guest.connection() == connection)
+        else {
+            return;
+        };
+        let link = self.pending.swap_remove(index);
+        if self.active.is_some() {
+            eprintln!(
+                "sluice supervisor: refusing authenticated guest connection {connection}; another guest already holds the channel"
+            );
+            return;
+        }
+        self.active = Some(link);
+        self.state = State {
+            vm: VmState::Running,
+            agent: AgentState::NotStarted,
+        };
+    }
+
+    fn closed(&mut self, connection: u64) {
+        if self.current_connection(connection) {
+            self.active = None;
+            if self.state.vm == VmState::Running {
+                self.state.agent = AgentState::Unknown;
+            }
+        } else {
+            self.pending
+                .retain(|guest| guest.connection() != connection);
+        }
+    }
+
     fn status(&self) -> SandboxStatus {
         SandboxStatus {
             name: self.sandbox.name.clone(),
@@ -269,23 +489,55 @@ impl Session<'_> {
         while self.exits.try_recv().is_ok() {
             exited = true;
         }
-        if let Some(process) = self.process.take()
-            && !exited
-        {
-            process.stop();
-            if self.exits.recv_timeout(STOP_GRACE).is_err() {
-                process.kill();
-                let _ = self.exits.recv_timeout(STOP_GRACE);
+        // Stop consuming guest events: a connection blocked on a full
+        // queue (a flooding agent during the power-off) must not hold the
+        // guest back from unmounting /work and powering off. Once a send
+        // fails the channel reader keeps draining and discarding frames
+        // until the guest closes, so its final output never blocks on a
+        // full socket buffer.
+        self.guest_events = None;
+        if let Some(process) = self.process.take() {
+            // A live guest channel gets an orderly power-off first: it
+            // stops the agent, syncs and unmounts /work. Only if that does
+            // not produce an exit do we signal the VMM.
+            let mut stopped = exited;
+            // Only a completed handshake has a writer thread that can
+            // deliver `PowerOff`; during `starting` the channel may be
+            // mid-handshake, so waiting would just stall for the grace
+            // period. The VMM signal below is the fallback.
+            if !stopped
+                && self.state.vm == VmState::Running
+                && let Some(guest) = self.active.take()
+                && guest.power_off()
+            {
+                stopped = self.exits.recv_timeout(POWER_OFF_GRACE).is_ok();
+            }
+            if !stopped {
+                process.stop();
+                if self.exits.recv_timeout(STOP_GRACE).is_err() {
+                    process.kill();
+                    let _ = self.exits.recv_timeout(STOP_GRACE);
+                }
             }
         }
+        self.active = None;
+        // Dropping the pending links shuts their sockets down, so their
+        // handshake threads see the error and exit.
+        self.pending.clear();
+        self.guest_listener = None;
         if let Some(mut network) = self.network.take() {
             network.stop();
         }
         let _ = fs::remove_file(self.home.supervisor_pid(&self.sandbox.name));
         let _ = super::socket::remove(&self.home.supervisor_socket(&self.sandbox.name));
+        let _ = super::socket::remove(&self.home.guest_socket(&self.sandbox.name));
     }
 
     fn on_vmm_exit(&mut self, code: Option<i32>) {
+        // The VMM's exit closes every guest connection; their threads
+        // report `Closed`, but the state transition happens here.
+        self.active = None;
+        self.pending.clear();
         match vmm::classify_exit(code) {
             ExitKind::PowerOff => {
                 self.state = State {
@@ -306,10 +558,8 @@ impl Session<'_> {
                 match self.vmm.start(self.home, self.sandbox, self.events.clone()) {
                     Ok(process) => {
                         self.process = Some(process);
-                        self.state = State {
-                            vm: VmState::Running,
-                            agent: AgentState::NotStarted,
-                        };
+                        // The new guest has not connected yet.
+                        self.state = State::STARTING;
                     }
                     Err(error) => {
                         eprintln!(
@@ -333,6 +583,8 @@ mod tests {
     use crate::supervisor::network::NoopLauncher;
     use crate::supervisor::vmm::FakeVmm;
     use crate::test_support::fixture_with_sandbox;
+    use sluice_proto::{Message, PROTOCOL_VERSION};
+    use std::io::BufReader;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -340,22 +592,78 @@ mod tests {
     struct Harness {
         _fixture: crate::test_support::Fixture,
         socket: PathBuf,
+        guest_socket: PathBuf,
+        label: String,
         fake: Arc<FakeVmm>,
         handle: JoinHandle<Result<()>>,
+    }
+
+    impl Harness {
+        /// Connects a scripted guest and waits for the handshake to be
+        /// reported as running. Returns the scripted guest's thread.
+        fn guest_connects(&self) -> JoinHandle<()> {
+            wait_until(|| self.guest_socket.exists());
+            let stream =
+                crate::supervisor::socket::connect(&self.guest_socket, Duration::from_secs(5))
+                    .unwrap();
+            let label = self.label.clone();
+            let fake = self.fake.clone();
+            let guest = std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                write_frame(
+                    &mut writer,
+                    &Message::Hello {
+                        version: PROTOCOL_VERSION,
+                        sandbox: label,
+                    },
+                )
+                .unwrap();
+                let mut reader = BufReader::new(stream);
+                assert!(matches!(
+                    read_frame::<Message>(&mut reader).unwrap(),
+                    Some(Message::Welcome { .. })
+                ));
+                assert_eq!(
+                    read_frame::<Message>(&mut reader).unwrap(),
+                    Some(Message::StartAgent)
+                );
+                // Stay connected until the supervisor closes the channel
+                // or asks for a power-off, which a real guest turns into a
+                // clean VMM exit.
+                while let Ok(Some(message)) = read_frame::<Message>(&mut reader) {
+                    if matches!(message, Message::PowerOff) {
+                        let _ = fake.exit(Some(0));
+                        break;
+                    }
+                }
+            });
+            wait_until(|| status(&self.socket).vm == VmState::Running);
+            guest
+        }
     }
 
     fn start() -> Harness {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        let policy =
-            crate::egress::Policy::parse(&fixture.ctx.config.agent("test").unwrap().egress)
-                .unwrap();
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let policy = crate::egress::Policy::parse(&agent.egress).unwrap();
+        let guest = Arc::new(
+            crate::supervisor::guest::GuestSetup::prepare(
+                &sandbox,
+                agent,
+                fixture.ctx.secrets.as_ref(),
+            )
+            .unwrap(),
+        );
         let socket = fixture.home.supervisor_socket("demo");
+        let guest_socket = fixture.home.guest_socket("demo");
+        let label = sandbox.label.clone();
         let fake = Arc::new(FakeVmm::new());
         let config = RuntimeConfig {
             home: fixture.home.clone(),
             sandbox,
             policy,
+            guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
             vmm: Box::new(fake.clone()),
         };
@@ -364,13 +672,15 @@ mod tests {
         Harness {
             _fixture: fixture,
             socket,
+            guest_socket,
+            label,
             fake,
             handle,
         }
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        for _ in 0..200 {
+        for _ in 0..500 {
             if condition() {
                 return;
             }
@@ -387,10 +697,13 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_running_and_a_crash_is_recorded() {
+    fn the_handshake_makes_the_vm_running_and_a_crash_is_recorded() {
         let harness = start();
+        assert_eq!(status(&harness.socket).vm, VmState::Starting);
+        let guest = harness.guest_connects();
         let observed = status(&harness.socket);
         assert_eq!(observed.vm, VmState::Running);
+        assert_eq!(observed.agent_state, AgentState::NotStarted);
         assert_eq!(observed.mappings.len(), 1);
         assert_eq!(harness.fake.starts(), 1);
 
@@ -402,36 +715,81 @@ mod tests {
         assert!(matches!(reply, Response::Ok { .. }));
         harness.handle.join().unwrap().unwrap();
         assert!(!harness.socket.exists());
+        guest.join().unwrap();
     }
 
     #[test]
     fn a_power_off_becomes_stopped_and_a_reboot_restarts_the_child() {
         let harness = start();
+        let guest = harness.guest_connects();
         assert!(harness.fake.exit(Some(0)));
         wait_until(|| status(&harness.socket).vm == VmState::Stopped);
+        guest.join().unwrap();
 
-        // A reboot restarts the VMM on the same disks.
-        let restarted_before = harness.fake.starts();
-        // There is no child after power-off, so stop and re-run is the
-        // realistic path; exercise Reboot on a fresh harness instead.
-        assert_eq!(restarted_before, 1);
         let reply = client::stop(&harness.socket).unwrap();
         assert!(matches!(reply, Response::Ok { .. }));
         harness.handle.join().unwrap().unwrap();
 
+        // A reboot restarts the VMM on the same disks; the new guest
+        // completes a fresh handshake on the same listener.
         let harness = start();
+        let first = harness.guest_connects();
         let before = harness.fake.starts();
         assert!(harness.fake.exit(Some(vmm::RESET_EXIT_CODE)));
         wait_until(|| harness.fake.starts() == before + 1);
-        wait_until(|| status(&harness.socket).vm == VmState::Running);
+        first.join().unwrap();
+        wait_until(|| status(&harness.socket).vm == VmState::Starting);
+        let second = harness.guest_connects();
         let reply = client::stop(&harness.socket).unwrap();
         assert!(matches!(reply, Response::Ok { .. }));
         harness.handle.join().unwrap().unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn a_stray_connection_does_not_replace_the_guest() {
+        use std::io::Read as _;
+
+        let harness = start();
+        let guest = harness.guest_connects();
+        let mut stray =
+            crate::supervisor::socket::connect(&harness.guest_socket, Duration::from_secs(5))
+                .unwrap();
+        // The supervisor refuses it before any handshake.
+        let mut byte = [0u8; 1];
+        assert!(matches!(stray.read(&mut byte), Ok(0) | Err(_)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(status(&harness.socket).vm, VmState::Running);
+        assert!(!guest.is_finished(), "the healthy channel was torn down");
+
+        let reply = client::stop(&harness.socket).unwrap();
+        assert!(matches!(reply, Response::Ok { .. }));
+        harness.handle.join().unwrap().unwrap();
+        guest.join().unwrap();
+    }
+
+    #[test]
+    fn a_stray_connection_before_boot_does_not_lock_out_the_guest() {
+        let harness = start();
+        // A local probe that connects and never sends Hello must not hold
+        // the slot the real guest needs.
+        let _stray =
+            crate::supervisor::socket::connect(&harness.guest_socket, Duration::from_secs(5))
+                .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let guest = harness.guest_connects();
+        assert_eq!(status(&harness.socket).vm, VmState::Running);
+
+        let reply = client::stop(&harness.socket).unwrap();
+        assert!(matches!(reply, Response::Ok { .. }));
+        harness.handle.join().unwrap().unwrap();
+        guest.join().unwrap();
     }
 
     #[test]
     fn egress_list_reports_the_policy_and_mutation_is_honest() {
         let harness = start();
+        let guest = harness.guest_connects();
         let list = client::call(
             &harness.socket,
             &Request::EgressList,
@@ -451,5 +809,6 @@ mod tests {
         let reply = client::stop(&harness.socket).unwrap();
         assert!(matches!(reply, Response::Ok { .. }));
         harness.handle.join().unwrap().unwrap();
+        guest.join().unwrap();
     }
 }

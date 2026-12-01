@@ -110,6 +110,7 @@ impl SupervisorProbe for FakeProbe {
 }
 
 pub mod client;
+pub mod guest;
 pub mod network;
 pub mod runtime;
 pub mod socket;

@@ -20,6 +20,15 @@ const SOCKET_PATH_LIMIT: usize = 100;
 
 /// Binds the supervisor socket, replacing a stale file first.
 pub fn bind(path: &Path) -> Result<UnixListener> {
+    bind_named(path, "supervisor")
+}
+
+/// Binds the unix socket libkrun dials when the guest opens the channel.
+pub fn bind_guest(path: &Path) -> Result<UnixListener> {
+    bind_named(path, "guest channel")
+}
+
+fn bind_named(path: &Path, purpose: &str) -> Result<UnixListener> {
     let length = path.as_os_str().to_string_lossy().len();
     if length > SOCKET_PATH_LIMIT {
         bail!(
@@ -28,13 +37,27 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
             path.display()
         );
     }
-    if let Some(parent) = path.parent() {
+    // `Path::new("sock").parent()` is `Some("")`; creating or restricting
+    // it fails, so treat a bare filename as having no parent.
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
+        // Bind creates the socket inode with the process umask before the
+        // chmod below; a 0700 parent keeps that instant unreachable to
+        // other users instead of relying on the chmod window being short.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("cannot restrict {}", parent.display()))?;
+        }
     }
     remove(path)?;
     let listener = UnixListener::bind(path)
-        .with_context(|| format!("cannot bind the supervisor socket at {}", path.display()))?;
+        .with_context(|| format!("cannot bind the {purpose} socket at {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -359,6 +382,18 @@ mod tests {
         let long = "a".repeat(SOCKET_PATH_LIMIT + 1);
         let error = bind(Path::new(&long)).unwrap_err().to_string();
         assert!(error.contains("SLUICE_HOME"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binding_restricts_the_parent_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("sandbox");
+        let path = dir.join("supervisor.sock");
+        let _listener = bind(&path).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
