@@ -109,6 +109,52 @@ fn check_program(program: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The filesystem UUID written by `ext4kit create --track`, as the guest
+/// needs it on the kernel command line.
+///
+/// It is 32 lower-case hex digits, the compact form `blkid` prints as
+/// `8-4-4-4-12` after hyphenation. The guest's superblock reader produces
+/// the same compact form and compares `sluice.work_uuid` against it after
+/// stripping any hyphens, so no hyphenated form is passed around.
+///
+/// Sluice otherwise never reads the sidecar. When the ext4kit library
+/// returns `fs_uuid` from `tracked::create`, this function goes away and
+/// `new` records the value in `sandbox.toml`. Until then the sidecar is
+/// the only place the UUID exists: the CLI does not print it, and reading
+/// the image is ext4kit's job.
+pub fn tracked_image_uuid(sidecar: &std::path::Path) -> Result<String> {
+    let text = std::fs::read_to_string(sidecar).with_context(|| {
+        format!(
+            "cannot read {}; the work disk must be created with `ext4kit create --track`",
+            sidecar.display()
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a valid tracking sidecar", sidecar.display()))?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if version > 1 {
+        bail!(
+            "{} has sidecar version {version}; this sluice understands version 1",
+            sidecar.display()
+        );
+    }
+    let uuid = value
+        .get("image_uuid")
+        .and_then(serde_json::Value::as_str)
+        .with_context(|| format!("{} has no image_uuid", sidecar.display()))?;
+    let uuid = uuid.replace('-', "").to_ascii_lowercase();
+    if uuid.len() != 32 || !uuid.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!(
+            "{} records an invalid image_uuid: {uuid:?}",
+            sidecar.display()
+        );
+    }
+    Ok(uuid)
+}
+
 /// The image import sluice needs to populate the cache.
 ///
 /// Like [`WorkDiskBuilder`], this is a trait so the commands can be tested
@@ -353,5 +399,32 @@ mod tests {
         let builder = Ext4kitCli::new("definitely-not-ext4kit");
         let error = builder.check_available().unwrap_err().to_string();
         assert!(error.contains("SLUICE_EXT4KIT"), "{error}");
+    }
+
+    #[test]
+    fn the_tracked_uuid_is_normalized_and_validated() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let sidecar = temp.path().join("work.img.ext4kit-tracked");
+        std::fs::write(
+            &sidecar,
+            r#"{"version":1,"image_uuid":"6F1C-2A3B-4C5D-6E7F-8091-A2B3C4D5E6F7"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tracked_image_uuid(&sidecar).unwrap(),
+            "6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7"
+        );
+
+        std::fs::write(&sidecar, r#"{"version":2,"image_uuid":"00"}"#).unwrap();
+        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
+        assert!(error.contains("version 2"), "{error}");
+
+        std::fs::write(&sidecar, r#"{"version":1}"#).unwrap();
+        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
+        assert!(error.contains("no image_uuid"), "{error}");
+
+        std::fs::remove_file(&sidecar).unwrap();
+        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
+        assert!(error.contains("--track"), "{error}");
     }
 }

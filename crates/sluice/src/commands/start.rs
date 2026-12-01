@@ -179,11 +179,10 @@ mod tests {
     }
 
     #[test]
-    fn the_vmm_stub_explains_the_planned_configuration() {
+    fn the_vmm_child_refuses_a_work_disk_without_tracking_data() {
         let fixture = fixture_with_sandbox("demo");
-        let error = run_vmm(&fixture.ctx, "demo").unwrap_err().to_string();
-        assert!(error.contains("libkrun 2.0"), "{error}");
-        assert!(error.contains("raw"), "{error}");
-        assert!(error.contains("TSI off"), "{error}");
+        let error = run_vmm(&fixture.ctx, "demo").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("--track"), "{text}");
     }
 }

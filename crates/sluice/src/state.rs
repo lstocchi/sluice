@@ -147,7 +147,9 @@ impl Sandbox {
 }
 
 /// A label is a git ref component and a directory component.
-fn validate_label(label: &str) -> Result<()> {
+/// Checks a label is a safe ref component and carries its random suffix.
+/// Also used by the VMM child before the label becomes a kernel argument.
+pub(crate) fn validate_label(label: &str) -> Result<()> {
     if label.is_empty() || label.len() > 80 {
         bail!("invalid label: {label:?}");
     }

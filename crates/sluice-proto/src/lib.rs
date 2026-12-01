@@ -15,6 +15,11 @@ pub use channel::{
     write_frame,
 };
 
+/// The vsock port the guest connects to and the supervisor serves the
+/// channel on. The VMM child also writes it into the kernel command line
+/// as `sluice.vsock_port`, so both ends read one constant.
+pub const GUEST_VSOCK_PORT: u32 = 1024;
+
 /// The state of a sandbox's VM, as the supervisor reports it.
 ///
 /// The first three variants are the supervisor's own state; `Crashed` is

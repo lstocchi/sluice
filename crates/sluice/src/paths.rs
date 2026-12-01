@@ -178,6 +178,13 @@ impl SluiceHome {
         self.sandbox_dir(name).join("gvproxy.sock")
     }
 
+    /// The endpoint the VMM child connects to when the guest opens the
+    /// channel; the supervisor listens here.
+    #[must_use]
+    pub fn guest_socket(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("guest.sock")
+    }
+
     #[must_use]
     pub fn gvproxy_services_socket(&self, name: &str) -> PathBuf {
         self.sandbox_dir(name).join("gvproxy-services.sock")
