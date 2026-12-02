@@ -12,6 +12,7 @@ mod ext4kit;
 mod label;
 mod paths;
 mod repo;
+mod secret_scan;
 mod secrets;
 mod state;
 mod supervisor;

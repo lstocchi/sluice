@@ -104,6 +104,51 @@ impl GuestSetup {
             credentials,
         })
     }
+
+    /// The literal values injected into the guest, for the per-snapshot
+    /// secret scan. Values never leave this process; only their labels
+    /// appear in a warning.
+    ///
+    /// Every agent env entry comes from the sandbox's secret store, so all
+    /// of them are secrets. Credential files are scanned both verbatim and
+    /// without trailing line endings: an agent that reads a single-line
+    /// file with `$(cat ...)` sees the trimmed form, which would otherwise
+    /// slip past the scan.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<crate::secret_scan::SecretValue> {
+        let mut values: Vec<crate::secret_scan::SecretValue> = self
+            .agent
+            .env
+            .iter()
+            .map(|(key, value)| {
+                crate::secret_scan::SecretValue::new(key.clone(), value.as_bytes().to_vec())
+            })
+            .collect();
+        for credential in &self.credentials {
+            values.push(crate::secret_scan::SecretValue::new(
+                credential.path.clone(),
+                credential.contents.clone(),
+            ));
+            let trimmed = trim_line_end(&credential.contents);
+            if trimmed.len() < credential.contents.len() && !trimmed.is_empty() {
+                values.push(crate::secret_scan::SecretValue::new(
+                    credential.path.clone(),
+                    trimmed.to_vec(),
+                ));
+            }
+        }
+        values
+    }
+}
+
+/// `bytes` without its trailing `\r`/`\n` run, which is what a shell's
+/// command substitution keeps.
+fn trim_line_end(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    &bytes[..end]
 }
 
 /// Something the guest told the supervisor, tagged with the connection it
@@ -558,6 +603,74 @@ mod tests {
             Some(Message::StartAgent)
         );
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_injected_values_are_available_to_the_secret_scan() {
+        use crate::state::{CredentialRef, EnvSecret};
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        sandbox.secrets.env.push(EnvSecret {
+            key: "API_KEY".to_owned(),
+            store_key: "sandbox/demo/env/API_KEY".to_owned(),
+        });
+        let store = InMemorySecretStore::new();
+        store
+            .put("sandbox/demo/env/API_KEY", b"value-1234")
+            .unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let credential = temp.path().join("credentials.json");
+        std::fs::write(&credential, b"{\"token\":\"abc\"}").unwrap();
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&credential).unwrap(),
+            guest: "/run/sluice/claude/.credentials.json".to_owned(),
+        });
+
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let setup = GuestSetup::prepare(&sandbox, agent, &store).unwrap();
+        let values = setup.secret_values();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values
+                .iter()
+                .any(|value| { value.label == "API_KEY" && value.value == b"value-1234" })
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| value.label.ends_with(".credentials.json"))
+        );
+    }
+
+    #[test]
+    fn a_credential_trailing_newline_is_scanned_both_ways() {
+        use crate::state::CredentialRef;
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        let store = InMemorySecretStore::new();
+        let temp = tempfile::TempDir::new().unwrap();
+        let credential = temp.path().join("token");
+        // A shell's `$(cat token)` drops the trailing newline, so the
+        // trimmed form must be scanned as well.
+        std::fs::write(&credential, b"token-value-123\n").unwrap();
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&credential).unwrap(),
+            guest: "/run/sluice/token".to_owned(),
+        });
+
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let setup = GuestSetup::prepare(&sandbox, agent, &store).unwrap();
+        let values = setup.secret_values();
+        assert!(
+            values
+                .iter()
+                .any(|value| value.value == b"token-value-123\n"),
+            "{values:?}"
+        );
+        assert!(
+            values.iter().any(|value| value.value == b"token-value-123"),
+            "{values:?}"
+        );
     }
 
     #[test]

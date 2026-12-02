@@ -31,6 +31,7 @@ use crate::ext4kit::{
     RepoSnapshot, RepoSnapshotOutcome, SnapshotFailure, SnapshotFailureKind, SnapshotReport,
     SnapshotSpec, Snapshotter,
 };
+use crate::secret_scan::{self, SecretValue};
 
 use super::guest::GuestControl;
 use super::socket::UnixStream;
@@ -248,6 +249,8 @@ pub struct Driver {
     pub image: PathBuf,
     pub label: String,
     pub settings: Settings,
+    /// The values sluice injected, scanned in every published blob.
+    pub secrets: Vec<SecretValue>,
     pub allow_unstable: bool,
     pub ignore_uuid: bool,
     pub max_blob_size_mib: Option<u64>,
@@ -333,18 +336,66 @@ pub fn spawn(mut driver: Driver, reply: UnixStream) {
         }
         let _running = Running(Arc::clone(&driver.running));
         let outcome = run(&mut driver);
+        let mut text = if outcome.success() {
+            render_success(&driver.label, &outcome)
+        } else {
+            render_failure(&driver.label, &outcome)
+        };
+        // Scan even on a failed run: a partial snapshot can still have
+        // published a commit in some repository, and any secret it carries
+        // must reach the error text too.
+        let scan = scan_published(&driver, &outcome);
+        let warnings = scan.render();
+        if !warnings.is_empty() {
+            for line in &warnings {
+                eprintln!("sluice supervisor: secret scan: {line}");
+            }
+            text.push('\n');
+            text.push_str(&warnings.join("\n"));
+        }
         // The image work is over: the worker was joined inside `run`.
         // Clear the flag before the reply write, which a suspended CLI can
-        // delay, so a concurrent `Stop` never waits on this socket.
+        // delay, so a concurrent `Stop` never waits on this socket. The
+        // scan above still counts as work: a `Stop` arriving during it must
+        // not tear the supervisor down before the warnings are written.
         driver.running.store(false, Ordering::SeqCst);
         let response = if outcome.success() {
-            Response::ok(render_success(&driver.label, &outcome))
+            Response::ok(text)
         } else {
-            Response::error(render_failure(&driver.label, &outcome))
+            Response::error(text)
         };
         let mut reply = reply;
         let _ = write_frame(&mut reply, &response);
     });
+}
+
+/// Scans the blobs this run published for the injected secret values.
+fn scan_published(driver: &Driver, outcome: &Outcome) -> secret_scan::Report {
+    // Nothing worth scanning would match; do not spawn git just to resolve
+    // base refs (which would also surface a spurious error on secret-less
+    // sandboxes).
+    if !driver
+        .secrets
+        .iter()
+        .any(|secret| secret.value.len() >= secret_scan::MIN_SECRET_BYTES)
+    {
+        return secret_scan::Report::default();
+    }
+    let Some(report) = &outcome.report else {
+        return secret_scan::Report::default();
+    };
+    let published: Vec<(String, String)> = report
+        .repos
+        .iter()
+        .filter_map(|repo| match &repo.outcome {
+            RepoSnapshotOutcome::Published(sha) => Some((repo.root.clone(), sha.clone())),
+            _ => None,
+        })
+        .collect();
+    let (refs, errors) = secret_scan::published_repositories(&published, &report.label);
+    let mut scan = secret_scan::scan(&refs, &driver.secrets);
+    scan.errors.extend(errors);
+    scan
 }
 
 /// The retry loop: one freeze-and-snapshot per attempt, with a fresh lease

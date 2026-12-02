@@ -400,6 +400,7 @@ impl Session<'_> {
             }
         };
         let (job, ack_rx) = Job::new(connection, Arc::clone(&self.lease_counter));
+        let secrets = self.guest_setup.secret_values();
         let driver = Driver {
             lease_counter: job.lease_counter(),
             lease: job.current_lease(),
@@ -411,6 +412,7 @@ impl Session<'_> {
             image: self.work_image.clone(),
             label: self.sandbox.label.clone(),
             settings: self.snapshot_settings,
+            secrets,
             allow_unstable: options.allow_unstable,
             ignore_uuid: options.ignore_uuid,
             max_blob_size_mib: options.max_blob_size_mib,
