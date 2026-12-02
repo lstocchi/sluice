@@ -131,6 +131,12 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
         guest,
         network: Box::new(GvproxyLauncher::from_env()),
         vmm: Box::new(ExternalVmm::from_env()),
+        snapshotter: Box::new(crate::ext4kit::Ext4kitSnapshotter::new()),
+        snapshot_settings: crate::supervisor::snapshot::Settings {
+            host_timeout: Duration::from_millis(ctx.config.defaults.freeze_host_timeout_ms),
+            guest_deadline: Duration::from_millis(ctx.config.defaults.freeze_guest_deadline_ms),
+            retries: ctx.config.defaults.snapshot_retries,
+        },
     })
 }
 
@@ -182,6 +188,12 @@ mod tests {
             guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
             vmm: Box::new(FakeVmm::new()),
+            snapshotter: Box::new(crate::ext4kit::FakeSnapshotter::new()),
+            snapshot_settings: crate::supervisor::snapshot::Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
         };
         let handle = std::thread::spawn(move || runtime::serve(config));
         for _ in 0..200 {

@@ -127,6 +127,28 @@ pub enum GuestEvent {
         stream: LogStream,
         data: Vec<u8>,
     },
+    /// The guest froze `/work` under `lease`.
+    Frozen {
+        connection: u64,
+        lease: u64,
+    },
+    /// The guest refused the freeze, or its ioctl failed.
+    FreezeFailed {
+        connection: u64,
+        lease: u64,
+        error: String,
+    },
+    /// The guest thawed `/work` under `lease` (its own watchdog included).
+    Thawed {
+        connection: u64,
+        lease: u64,
+    },
+    /// The guest could not thaw; the supervisor raises its alarm.
+    ThawFailed {
+        connection: u64,
+        lease: u64,
+        error: String,
+    },
     /// A protocol or peer error worth logging but not a channel end.
     Warning {
         connection: u64,
@@ -167,6 +189,36 @@ impl GuestLink {
     /// Returns false when the channel is already closed.
     pub fn power_off(&self) -> bool {
         self.outbox.send(Message::PowerOff).is_ok()
+    }
+
+    /// A cloneable handle for the snapshot driver: it sends freeze and thaw
+    /// requests without holding the connection's reader.
+    #[must_use]
+    pub fn control(&self) -> GuestControl {
+        GuestControl {
+            outbox: self.outbox.clone(),
+        }
+    }
+}
+
+/// Sends freeze and thaw requests to one guest connection.
+#[derive(Clone, Debug)]
+pub struct GuestControl {
+    outbox: Sender<Message>,
+}
+
+impl GuestControl {
+    /// Asks the guest to freeze `/work`. `deadline_ms` is relative to the
+    /// guest's receipt.
+    pub fn freeze(&self, lease: u64, deadline_ms: u64) -> bool {
+        self.outbox
+            .send(Message::Freeze { lease, deadline_ms })
+            .is_ok()
+    }
+
+    /// Asks the guest to thaw `/work`.
+    pub fn thaw(&self, lease: u64) -> bool {
+        self.outbox.send(Message::Thaw { lease }).is_ok()
     }
 }
 
@@ -249,6 +301,18 @@ fn run(
             },
             Ok(Some(Message::AgentStarted { pid })) => GuestEvent::AgentStarted { connection, pid },
             Ok(Some(Message::AgentExited { code })) => GuestEvent::AgentExited { connection, code },
+            Ok(Some(Message::Frozen { lease })) => GuestEvent::Frozen { connection, lease },
+            Ok(Some(Message::FreezeFailed { lease, error })) => GuestEvent::FreezeFailed {
+                connection,
+                lease,
+                error,
+            },
+            Ok(Some(Message::Thawed { lease })) => GuestEvent::Thawed { connection, lease },
+            Ok(Some(Message::ThawFailed { lease, error })) => GuestEvent::ThawFailed {
+                connection,
+                lease,
+                error,
+            },
             Ok(Some(Message::Error { message })) => GuestEvent::Warning {
                 connection,
                 message,

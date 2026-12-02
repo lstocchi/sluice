@@ -113,5 +113,6 @@ pub mod client;
 pub mod guest;
 pub mod network;
 pub mod runtime;
+pub mod snapshot;
 pub mod socket;
 pub mod vmm;

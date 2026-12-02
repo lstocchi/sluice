@@ -7,22 +7,26 @@
 //! gvproxy behind.
 
 use anyhow::{Context as _, Result, bail};
-use sluice_proto::rpc::{Request, Response};
+use sluice_proto::rpc::{Request, Response, SnapshotRequest};
 use sluice_proto::{
     AgentState, LogStream, MappingView, SandboxStatus, VmState, read_frame, write_frame,
 };
 use std::fs;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::Duration;
 
 use crate::egress::Policy;
+use crate::ext4kit::Snapshotter;
 use crate::paths::SluiceHome;
 use crate::state::Sandbox;
 
 use super::guest::{self, GuestEvent, GuestLink, GuestSetup};
 use super::network::{NetworkLauncher, NetworkProcess};
+use super::snapshot::{self, Driver, Job, Settings};
 use super::socket::{UnixListener, UnixStream};
 use super::vmm::{self, ExitKind, VmmProcess, VmmRunner};
 
@@ -53,6 +57,10 @@ pub struct RuntimeConfig {
     pub guest: Arc<GuestSetup>,
     pub network: Box<dyn NetworkLauncher>,
     pub vmm: Box<dyn VmmRunner>,
+    /// The ext4kit snapshot boundary.
+    pub snapshotter: Box<dyn Snapshotter>,
+    /// Freeze timeouts and retry policy, from `config.toml`.
+    pub snapshot_settings: Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +98,13 @@ struct Session<'a> {
     network: Option<Box<dyn NetworkProcess>>,
     state: State,
     process: Option<VmmProcess>,
+    snapshotter: Arc<dyn Snapshotter>,
+    snapshot_settings: Settings,
+    work_image: PathBuf,
+    /// Allocates freeze leases for every snapshot job and retry.
+    lease_counter: Arc<AtomicU64>,
+    /// The snapshot in flight, if any.
+    snapshot: Option<Job>,
 }
 
 /// The agent and console logs the guest writes to.
@@ -132,6 +147,8 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         guest,
         network,
         vmm,
+        snapshotter,
+        snapshot_settings,
     } = config;
     let name = sandbox.name.clone();
     prepare_logs(&home, &name)?;
@@ -203,6 +220,11 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         network: Some(network),
         state: State::STARTING,
         process: Some(process),
+        snapshotter: Arc::from(snapshotter),
+        snapshot_settings,
+        work_image: home.work_image(&name),
+        lease_counter: Arc::new(AtomicU64::new(1)),
+        snapshot: None,
     };
     // The VM stays `starting` until the guest completes the handshake.
 
@@ -253,7 +275,12 @@ fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> 
                         );
                         continue;
                     }
-                    let (response, stop) = handle_connection(&mut stream, session);
+                    let Some((response, stop)) = handle_connection(&mut stream, session) else {
+                        // A snapshot job replies on its own clone once the
+                        // guest is thawed; the event loop must stay free to
+                        // route freeze acks and handle `stop`.
+                        continue;
+                    };
                     if stop {
                         // Stop the children and remove the PID file and
                         // socket before acknowledging, so `sluice stop &&
@@ -283,28 +310,32 @@ fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> 
     }
 }
 
-fn handle_connection(stream: &mut UnixStream, session: &mut Session<'_>) -> (Response, bool) {
+fn handle_connection(
+    stream: &mut UnixStream,
+    session: &mut Session<'_>,
+) -> Option<(Response, bool)> {
     let request = match read_frame::<Request>(stream) {
         Ok(Some(request)) => request,
-        Ok(None) => return (Response::error("empty request"), false),
+        Ok(None) => return Some((Response::error("empty request"), false)),
         Err(error) => {
-            return (
+            return Some((
                 Response::error(format!("cannot read the request: {error}")),
                 false,
-            );
+            ));
         }
     };
-    session.respond(request)
+    session.respond(request, stream)
 }
 
 impl Session<'_> {
-    fn respond(&mut self, request: Request) -> (Response, bool) {
+    fn respond(&mut self, request: Request, stream: &mut UnixStream) -> Option<(Response, bool)> {
         match request {
-            Request::Status => (Response::Status(self.status()), false),
-            Request::Stop => (
+            Request::Status => Some((Response::Status(self.status()), false)),
+            Request::Stop => Some((
                 Response::ok(format!("stopped sandbox '{}'", self.sandbox.name)),
                 true,
-            ),
+            )),
+            Request::Snapshot(options) => self.start_snapshot(&options, stream),
             Request::EgressList => {
                 let domains = self
                     .policy
@@ -318,15 +349,77 @@ impl Session<'_> {
                 } else {
                     format!("allowed: {domains}")
                 };
-                (Response::ok(message), false)
+                Some((Response::ok(message), false))
             }
-            Request::EgressAdd { domain } | Request::EgressRemove { domain } => (
+            Request::EgressAdd { domain } | Request::EgressRemove { domain } => Some((
                 Response::error(format!(
                     "runtime egress change for {domain} needs the #687 REST API, which the next change adds"
                 )),
                 false,
-            ),
+            )),
         }
+    }
+
+    /// Starts one snapshot job. The job writes the reply on a clone of the
+    /// CLI's connection, so a long freeze never blocks the event loop.
+    fn start_snapshot(
+        &mut self,
+        options: &SnapshotRequest,
+        stream: &mut UnixStream,
+    ) -> Option<(Response, bool)> {
+        if self.state.vm != VmState::Running {
+            return Some((
+                Response::error(format!(
+                    "sandbox '{}' is {}; start it before snapshotting",
+                    self.sandbox.name, self.state.vm
+                )),
+                false,
+            ));
+        }
+        if self.snapshot.as_ref().is_some_and(Job::is_running) {
+            return Some((
+                Response::error("a snapshot of this sandbox is already running"),
+                false,
+            ));
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Some((
+                Response::error("the guest channel is not connected yet"),
+                false,
+            ));
+        };
+        let connection = active.connection();
+        let control = active.control();
+        let reply = match stream.try_clone() {
+            Ok(reply) => reply,
+            Err(error) => {
+                return Some((
+                    Response::error(format!("cannot keep the request connection open: {error}")),
+                    false,
+                ));
+            }
+        };
+        let (job, ack_rx) = Job::new(connection, Arc::clone(&self.lease_counter));
+        let driver = Driver {
+            lease_counter: job.lease_counter(),
+            lease: job.current_lease(),
+            freeze: job.freeze_state(),
+            ack_rx,
+            running: job.running_flag(),
+            control,
+            snapshotter: Arc::clone(&self.snapshotter),
+            image: self.work_image.clone(),
+            label: self.sandbox.label.clone(),
+            settings: self.snapshot_settings,
+            allow_unstable: options.allow_unstable,
+            ignore_uuid: options.ignore_uuid,
+            max_blob_size_mib: options.max_blob_size_mib,
+            max_total_size_mib: options.max_total_size_mib,
+        };
+        self.snapshot = Some(job);
+        snapshot::spawn(driver, reply);
+        // The job writes the reply; no immediate response.
+        None
     }
 
     /// Accepts every pending guest connection. A connection only becomes
@@ -407,6 +500,34 @@ impl Session<'_> {
                 stream,
                 data,
             } if self.current_connection(connection) => self.logs.write(stream, &data),
+            GuestEvent::Frozen { connection, lease } => {
+                if let Some(job) = &self.snapshot {
+                    job.guest_froze(connection, lease);
+                }
+            }
+            GuestEvent::FreezeFailed {
+                connection,
+                lease,
+                error,
+            } => {
+                if let Some(job) = &self.snapshot {
+                    job.freeze_failed(connection, lease, error);
+                }
+            }
+            GuestEvent::Thawed { connection, lease } => {
+                if let Some(job) = &self.snapshot {
+                    job.guest_thawed(connection, lease);
+                }
+            }
+            GuestEvent::ThawFailed {
+                connection,
+                lease,
+                error,
+            } => {
+                if let Some(job) = &self.snapshot {
+                    job.thaw_failed(connection, lease, error);
+                }
+            }
             GuestEvent::Warning {
                 connection,
                 message,
@@ -445,6 +566,11 @@ impl Session<'_> {
 
     fn closed(&mut self, connection: u64) {
         if self.current_connection(connection) {
+            if let Some(job) = &self.snapshot
+                && job.connection() == connection
+            {
+                job.channel_lost();
+            }
             self.active = None;
             if self.state.vm == VmState::Running {
                 self.state.agent = AgentState::Unknown;
@@ -479,6 +605,15 @@ impl Session<'_> {
     /// removes the PID file and socket. Idempotent: a second call finds
     /// nothing left to do.
     fn shutdown(&mut self) {
+        // A snapshot in flight must not publish once shutdown starts; the
+        // guest thaws itself on its power-off path. Wait (briefly) for the
+        // driver to release work.img so `sluice stop` replies only after
+        // ext4kit is no longer holding it: `sluice stop && sluice rm`
+        // would otherwise fail on Windows with a sharing violation.
+        if let Some(job) = &self.snapshot {
+            job.channel_lost();
+            job.wait_idle(snapshot::SNAPSHOT_STOP_GRACE);
+        }
         // At most one child runs at a time and the loop consumes its
         // predecessor's exit before starting the next, so an exit left in
         // the queue belongs to `self.process`. Draining it first keeps us
@@ -536,6 +671,9 @@ impl Session<'_> {
     fn on_vmm_exit(&mut self, code: Option<i32>) {
         // The VMM's exit closes every guest connection; their threads
         // report `Closed`, but the state transition happens here.
+        if let Some(job) = &self.snapshot {
+            job.channel_lost();
+        }
         self.active = None;
         self.pending.clear();
         match vmm::classify_exit(code) {
@@ -579,6 +717,7 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ext4kit::{RepoSnapshot, RepoSnapshotOutcome, SnapshotReport};
     use crate::supervisor::client;
     use crate::supervisor::network::NoopLauncher;
     use crate::supervisor::vmm::FakeVmm;
@@ -595,19 +734,38 @@ mod tests {
         guest_socket: PathBuf,
         label: String,
         fake: Arc<FakeVmm>,
+        snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        /// Every freeze, thaw and power-off the scripted guest received.
+        requests: Arc<std::sync::Mutex<Vec<Message>>>,
         handle: JoinHandle<Result<()>>,
+    }
+
+    /// How the scripted guest answers a `Thaw`.
+    #[derive(Clone, Copy, Debug)]
+    enum Thaw {
+        Confirm,
+        /// Stay silent, so the supervisor's confirmation wait times out.
+        Silence,
+        /// Report that the ioctl failed.
+        Fail,
     }
 
     impl Harness {
         /// Connects a scripted guest and waits for the handshake to be
         /// reported as running. Returns the scripted guest's thread.
         fn guest_connects(&self) -> JoinHandle<()> {
+            self.guest_connects_with(Thaw::Confirm)
+        }
+
+        /// As [`Harness::guest_connects`], with control over the thaw.
+        fn guest_connects_with(&self, thaw: Thaw) -> JoinHandle<()> {
             wait_until(|| self.guest_socket.exists());
             let stream =
                 crate::supervisor::socket::connect(&self.guest_socket, Duration::from_secs(5))
                     .unwrap();
             let label = self.label.clone();
             let fake = self.fake.clone();
+            let requests = Arc::clone(&self.requests);
             let guest = std::thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 write_frame(
@@ -631,18 +789,83 @@ mod tests {
                 // or asks for a power-off, which a real guest turns into a
                 // clean VMM exit.
                 while let Ok(Some(message)) = read_frame::<Message>(&mut reader) {
-                    if matches!(message, Message::PowerOff) {
-                        let _ = fake.exit(Some(0));
-                        break;
+                    match &message {
+                        Message::Freeze { lease, .. } => {
+                            requests.lock().unwrap().push(message.clone());
+                            write_frame(&mut writer, &Message::Frozen { lease: *lease }).unwrap();
+                        }
+                        Message::Thaw { lease } => {
+                            requests.lock().unwrap().push(message.clone());
+                            match thaw {
+                                Thaw::Confirm => {
+                                    write_frame(&mut writer, &Message::Thawed { lease: *lease })
+                                        .unwrap();
+                                }
+                                Thaw::Silence => {}
+                                Thaw::Fail => {
+                                    write_frame(
+                                        &mut writer,
+                                        &Message::ThawFailed {
+                                            lease: *lease,
+                                            error: "the thaw ioctl failed".to_owned(),
+                                        },
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        Message::PowerOff => {
+                            let _ = fake.exit(Some(0));
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             });
             wait_until(|| status(&self.socket).vm == VmState::Running);
             guest
         }
+
+        fn freezes(&self) -> Vec<u64> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Freeze { lease, .. } => Some(*lease),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn thaws(&self) -> Vec<u64> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Thaw { lease } => Some(*lease),
+                    _ => None,
+                })
+                .collect()
+        }
     }
 
     fn start() -> Harness {
+        start_with(
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        )
+    }
+
+    fn start_with(
+        snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        snapshot_settings: Settings,
+    ) -> Harness {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
         let agent = fixture.ctx.config.agent("test").unwrap();
@@ -666,6 +889,8 @@ mod tests {
             guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
             vmm: Box::new(fake.clone()),
+            snapshotter: Box::new(snapshotter.clone()),
+            snapshot_settings,
         };
         let handle = std::thread::spawn(move || serve(config));
         wait_until(|| socket.exists());
@@ -675,6 +900,8 @@ mod tests {
             guest_socket,
             label,
             fake,
+            snapshotter,
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             handle,
         }
     }
@@ -784,6 +1011,298 @@ mod tests {
         assert!(matches!(reply, Response::Ok { .. }));
         harness.handle.join().unwrap().unwrap();
         guest.join().unwrap();
+    }
+
+    fn snapshot_request() -> sluice_proto::rpc::SnapshotRequest {
+        sluice_proto::rpc::SnapshotRequest::default()
+    }
+
+    fn snapshot(socket: &std::path::Path) -> Response {
+        client::snapshot(socket, &snapshot_request()).unwrap()
+    }
+
+    fn report_with(repos: Vec<(&str, RepoSnapshotOutcome)>) -> SnapshotReport {
+        SnapshotReport {
+            label: "demo-3f9a1c".to_owned(),
+            repos: repos
+                .into_iter()
+                .map(|(root, outcome)| RepoSnapshot {
+                    root: root.to_owned(),
+                    outcome,
+                    notes: Vec::new(),
+                })
+                .collect(),
+            notes: Vec::new(),
+            gates: Vec::new(),
+        }
+    }
+
+    fn stop_and_join(harness: Harness, guest: JoinHandle<()>) {
+        let reply = client::stop(&harness.socket).unwrap();
+        assert!(matches!(reply, Response::Ok { .. }));
+        harness.handle.join().unwrap().unwrap();
+        guest.join().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_freezes_and_thaws_around_the_snapshot() {
+        let harness = start();
+        let guest = harness.guest_connects();
+        let reply = snapshot(&harness.socket);
+        let Response::Ok { message } = reply else {
+            panic!("expected success, got {reply:?}");
+        };
+        assert!(message.contains("published abc1234"), "{message}");
+        assert!(message.contains("freeze window"), "{message}");
+        assert!(message.contains("refs/ext4kit/"), "{message}");
+
+        let calls = harness.snapshotter.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].before_publish);
+        // One freeze and its matching thaw, under the same lease.
+        assert_eq!(harness.freezes(), harness.thaws());
+        assert_eq!(harness.freezes().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_lost_freeze_blocks_publication_and_still_thaws() {
+        let snapshotter =
+            Arc::new(crate::ext4kit::FakeSnapshotter::new().delaying(Duration::from_millis(300)));
+        let harness = start_with(
+            snapshotter,
+            Settings {
+                host_timeout: Duration::from_millis(100),
+                guest_deadline: Duration::from_millis(1_000),
+                retries: 0,
+            },
+        );
+        let guest = harness.guest_connects();
+        let reply = snapshot(&harness.socket);
+        let Response::Error { message } = reply else {
+            panic!("expected a refusal, got {reply:?}");
+        };
+        assert!(message.contains("failed"), "{message}");
+        assert!(message.contains("before_publish"), "{message}");
+
+        // The host timeout fired before the snapshot checked the hook, and
+        // the guest was thawed exactly once.
+        let calls = harness.snapshotter.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].before_publish);
+        assert_eq!(harness.freezes(), harness.thaws());
+        assert_eq!(harness.freezes().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_concurrent_repository_is_retried_once() {
+        let mut concurrent = crate::ext4kit::fake_snapshot_report();
+        concurrent.repos[0].outcome = crate::ext4kit::RepoSnapshotOutcome::Concurrent;
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::with_outcomes(vec![
+            Ok(concurrent),
+            Ok(crate::ext4kit::fake_snapshot_report()),
+        ]));
+        let harness = start_with(
+            snapshotter.clone(),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = snapshot(&harness.socket) else {
+            panic!("the retry did not publish");
+        };
+        assert!(message.contains("published abc1234"), "{message}");
+        assert!(message.contains("after 2 attempt"), "{message}");
+        assert_eq!(snapshotter.calls().len(), 2);
+        assert_eq!(harness.freezes().len(), 2);
+        assert_eq!(harness.thaws().len(), 2);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_retryable_failure_is_not_retried_when_the_thaw_is_unconfirmed() {
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::failing(
+            crate::ext4kit::SnapshotFailureKind::FreezeLost,
+        ));
+        let harness = start_with(
+            snapshotter.clone(),
+            Settings {
+                host_timeout: Duration::from_millis(100),
+                guest_deadline: Duration::from_secs(1),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects_with(Thaw::Silence);
+        let Response::Error { message } = snapshot(&harness.socket) else {
+            panic!("expected a failure");
+        };
+        assert!(message.contains("did not confirm the thaw"), "{message}");
+        assert!(message.contains("not retried"), "{message}");
+        // One freeze, not two: a second would start while the guest is
+        // still frozen under the first lease.
+        assert_eq!(snapshotter.calls().len(), 1);
+        assert_eq!(harness.freezes().len(), 1);
+        assert_eq!(harness.thaws().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_thaw_failure_also_blocks_a_retry() {
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::failing(
+            crate::ext4kit::SnapshotFailureKind::FreezeLost,
+        ));
+        let harness = start_with(
+            snapshotter.clone(),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects_with(Thaw::Fail);
+        let Response::Error { message } = snapshot(&harness.socket) else {
+            panic!("expected a failure");
+        };
+        assert!(message.contains("the thaw ioctl failed"), "{message}");
+        assert_eq!(snapshotter.calls().len(), 1);
+        assert_eq!(harness.freezes().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_commit_published_by_a_retried_attempt_is_still_reported() {
+        let partial = report_with(vec![
+            ("/a", RepoSnapshotOutcome::Published("aaa".to_owned())),
+            ("/b", RepoSnapshotOutcome::Concurrent),
+        ]);
+        let complete = report_with(vec![
+            ("/a", RepoSnapshotOutcome::NoChanges),
+            ("/b", RepoSnapshotOutcome::Published("bbb".to_owned())),
+        ]);
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::with_outcomes(vec![
+            Ok(partial),
+            Ok(complete),
+        ]));
+        let harness = start_with(
+            snapshotter,
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = snapshot(&harness.socket) else {
+            panic!("the retry did not publish");
+        };
+        assert!(message.contains("published aaa in /a"), "{message}");
+        assert!(message.contains("published bbb in /b"), "{message}");
+        assert!(message.contains("after 2 attempt"), "{message}");
+        assert!(message.contains("cherry-pick aaa"), "{message}");
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_failed_retry_still_reports_what_the_earlier_attempt_published() {
+        let partial = report_with(vec![
+            ("/a", RepoSnapshotOutcome::Published("aaa".to_owned())),
+            ("/b", RepoSnapshotOutcome::Concurrent),
+        ]);
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::with_outcomes(vec![
+            Ok(partial),
+            Err(crate::ext4kit::SnapshotFailure::new(
+                crate::ext4kit::SnapshotFailureKind::Other,
+                "the second freeze never started",
+            )),
+        ]));
+        let harness = start_with(
+            snapshotter,
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects();
+        let Response::Error { message } = snapshot(&harness.socket) else {
+            panic!("expected the retry to fail");
+        };
+        assert!(
+            message.contains("the second freeze never started"),
+            "{message}"
+        );
+        assert!(message.contains("published aaa in /a"), "{message}");
+        assert!(message.contains("cherry-pick aaa"), "{message}");
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_journal_refusal_is_surfaced_without_a_retry() {
+        let snapshotter = Arc::new(crate::ext4kit::FakeSnapshotter::failing(
+            crate::ext4kit::SnapshotFailureKind::JournalNotEmpty,
+        ));
+        let harness = start_with(
+            snapshotter.clone(),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        );
+        let guest = harness.guest_connects();
+        let reply = snapshot(&harness.socket);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("canned failure")),
+            "{reply:?}"
+        );
+        // A non-retryable failure freezes once and thaws once.
+        assert_eq!(snapshotter.calls().len(), 1);
+        assert_eq!(harness.freezes().len(), 1);
+        assert_eq!(harness.thaws().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_second_snapshot_is_refused_while_one_runs() {
+        let harness = start_with(
+            Arc::new(crate::ext4kit::FakeSnapshotter::new().delaying(Duration::from_millis(300))),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 0,
+            },
+        );
+        let guest = harness.guest_connects();
+        let socket = harness.socket.clone();
+        let first = std::thread::spawn(move || {
+            client::snapshot(&socket, &sluice_proto::rpc::SnapshotRequest::default()).unwrap()
+        });
+        wait_until(|| !harness.freezes().is_empty());
+        let second = snapshot(&harness.socket);
+        assert!(
+            matches!(&second, Response::Error { message } if message.contains("already running")),
+            "{second:?}"
+        );
+        assert!(matches!(first.join().unwrap(), Response::Ok { .. }));
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_snapshot_of_a_stopped_vm_is_refused() {
+        let harness = start();
+        let guest = harness.guest_connects();
+        assert!(harness.fake.exit(Some(0)));
+        wait_until(|| status(&harness.socket).vm == VmState::Stopped);
+        let reply = snapshot(&harness.socket);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("start it before snapshotting")),
+            "{reply:?}"
+        );
+        stop_and_join(harness, guest);
     }
 
     #[test]

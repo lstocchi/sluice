@@ -81,6 +81,25 @@ fn run() -> Result<()> {
         }
         CliCommand::Start { name } => print!("{}", commands::start::run(&ctx, &name)?),
         CliCommand::Stop { name } => print!("{}", commands::stop::run(&ctx, &name)?),
+        CliCommand::Snapshot {
+            name,
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+        } => {
+            let report = commands::snapshot::run(
+                &ctx,
+                &name,
+                &commands::snapshot::SnapshotOptions {
+                    allow_unstable,
+                    ignore_uuid,
+                    max_blob_size_mib: max_blob_size,
+                    max_total_size_mib: max_total_size,
+                },
+            )?;
+            print!("{report}");
+        }
         CliCommand::Logs {
             name,
             follow,
