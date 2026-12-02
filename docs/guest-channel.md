@@ -109,9 +109,9 @@ The supervisor binds `guest.sock` before the VMM starts, so a guest that
 connects during boot finds it; the listener's backlog holds the
 connection until the event loop accepts it. Accepted connections are
 numbered and served on their own thread: the handshake happens there,
-then a reader thread forwards `Log`, `AgentStarted`, `AgentExited` and
-`Error` frames while a writer thread carries `PowerOff` (and, once
-snapshots land, `Freeze`/`Thaw`) back.
+then a reader thread forwards `Log`, `AgentStarted`, `AgentExited`,
+`Frozen`/`FreezeFailed`, `Thawed`/`ThawFailed` and `Error` frames while a
+writer thread carries `PowerOff`, `Freeze` and `Thaw` back.
 
 - **Only a completed `Hello` claims the active slot.** A connection stays
   pending while it handshakes, so a local probe that connects and stays

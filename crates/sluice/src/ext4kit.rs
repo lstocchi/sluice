@@ -1,10 +1,13 @@
 //! The ext4kit boundary.
 //!
 //! ext4kit is imported as a library. Snapshots run through
-//! `ext4kit::tracked::snapshot` behind [`Snapshotter`]. `new` still shells
-//! out to `ext4kit create` through [`Ext4kitCli`] until it consumes the
-//! library's `tracked::create`; the UUID is read from the sidecar for the
-//! same reason.
+//! `ext4kit::tracked::snapshot` behind [`Snapshotter`], because the freeze
+//! guard (`before_publish`) has to run in the same process between the last
+//! image read and the ref update. `new` still shells out to `ext4kit create`
+//! through [`Ext4kitCli`], and OCI images are still pulled through
+//! [`Ext4kitImagePuller`], until those library entry points are ready; the
+//! UUID is read from the sidecar for the same reason. These boundaries are
+//! traits, so the commands do not change when the CLI adapters go away.
 //!
 //! Sluice never reads the image or its sidecar through this boundary; it
 //! only asks for the operation and surfaces the result. The one exception
