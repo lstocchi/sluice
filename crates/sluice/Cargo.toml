@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ext4kit.workspace = true
 getrandom.workspace = true
 krun.workspace = true
 serde.workspace = true
