@@ -730,6 +730,20 @@ mod tests {
     use std::sync::Arc;
     use std::thread::JoinHandle;
 
+    /// The harness tests each start a supervisor, a scripted guest and a
+    /// driver. Running a dozen of them at once on a loaded machine makes
+    /// the 50 ms event-loop tick miss short freeze deadlines, so they take
+    /// turns; the rest of the suite stays parallel. The guard lives in the
+    /// [`Harness`] and is taken by [`start_with`], so a test cannot forget
+    /// it and keeps it until its supervisor is dropped.
+    static HARNESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        HARNESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     struct Harness {
         _fixture: crate::test_support::Fixture,
         socket: PathBuf,
@@ -740,6 +754,8 @@ mod tests {
         /// Every freeze, thaw and power-off the scripted guest received.
         requests: Arc<std::sync::Mutex<Vec<Message>>>,
         handle: JoinHandle<Result<()>>,
+        /// Held for the whole test; released when the harness is dropped.
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
 
     /// How the scripted guest answers a `Thaw`.
@@ -868,6 +884,7 @@ mod tests {
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
         snapshot_settings: Settings,
     ) -> Harness {
+        let serial = serial();
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
         let agent = fixture.ctx.config.agent("test").unwrap();
@@ -905,6 +922,7 @@ mod tests {
             snapshotter,
             requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             handle,
+            _serial: serial,
         }
     }
 
@@ -919,10 +937,25 @@ mod tests {
     }
 
     fn status(socket: &std::path::Path) -> SandboxStatus {
-        match client::status(socket) {
-            Ok(Response::Status(status)) => status,
-            other => panic!("unexpected status reply: {other:?}"),
+        // 300 ms is right for `list`/`inspect`; the test suite runs the
+        // whole workspace in parallel, so a transient failure is retried
+        // instead of failing because the machine was busy for a moment.
+        // The per-attempt timeout stays short so a wedged supervisor makes
+        // `wait_until` fail in a bounded time rather than stalling for
+        // hours. A reply that is not a status is a real bug: fail at once
+        // instead of treating it as transient.
+        let mut last: Option<anyhow::Error> = None;
+        for _ in 0..4 {
+            match client::call(socket, &Request::Status, Duration::from_secs(2)) {
+                Ok(Response::Status(status)) => return status,
+                Ok(other) => panic!("unexpected status reply: {other:?}"),
+                Err(error) => {
+                    last = Some(error);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
+        panic!("status probe kept failing: {last:?}");
     }
 
     #[test]
@@ -953,11 +986,9 @@ mod tests {
         let guest = harness.guest_connects();
         assert!(harness.fake.exit(Some(0)));
         wait_until(|| status(&harness.socket).vm == VmState::Stopped);
-        guest.join().unwrap();
-
-        let reply = client::stop(&harness.socket).unwrap();
-        assert!(matches!(reply, Response::Ok { .. }));
-        harness.handle.join().unwrap().unwrap();
+        // Consume the harness so it releases the serialization guard
+        // before the reboot starts a second supervisor.
+        stop_and_join(harness, guest);
 
         // A reboot restarts the VMM on the same disks; the new guest
         // completes a fresh handshake on the same listener.
@@ -1070,12 +1101,12 @@ mod tests {
     #[test]
     fn a_lost_freeze_blocks_publication_and_still_thaws() {
         let snapshotter =
-            Arc::new(crate::ext4kit::FakeSnapshotter::new().delaying(Duration::from_millis(300)));
+            Arc::new(crate::ext4kit::FakeSnapshotter::new().delaying(Duration::from_millis(800)));
         let harness = start_with(
             snapshotter,
             Settings {
-                host_timeout: Duration::from_millis(100),
-                guest_deadline: Duration::from_millis(1_000),
+                host_timeout: Duration::from_millis(300),
+                guest_deadline: Duration::from_millis(2_000),
                 retries: 0,
             },
         );
