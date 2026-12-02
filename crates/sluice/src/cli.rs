@@ -112,6 +112,16 @@ pub enum CliCommand {
         max_total_size: Option<u64>,
     },
 
+    /// Show git diff base..head for the sandbox's mapped repositories.
+    Diff {
+        /// Sandbox name.
+        name: String,
+
+        /// Restrict the diff to a host folder (or a folder inside one).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
+
     /// Show the console and agent logs.
     Logs {
         /// Sandbox name.
@@ -298,6 +308,49 @@ mod tests {
                 max_blob_size: Some(1),
                 max_total_size: Some(2048),
                 ..
+            } if name == "demo"
+        ));
+    }
+
+    #[test]
+    fn snapshot_and_diff_parse() {
+        let cli = Cli::try_parse_from([
+            "sluice",
+            "snapshot",
+            "demo",
+            "--allow-unstable",
+            "--ignore-uuid",
+            "--max-blob-size",
+            "10",
+            "--max-total-size",
+            "20",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Snapshot {
+                ref name,
+                allow_unstable: true,
+                ignore_uuid: true,
+                max_blob_size: Some(10),
+                max_total_size: Some(20),
+            } if name == "demo"
+        ));
+
+        let cli = Cli::try_parse_from(["sluice", "diff", "demo", "--path", "C:/src/sub"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Diff {
+                ref name,
+                path: Some(ref path),
+            } if name == "demo" && path == "C:/src/sub"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "diff", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Diff {
+                ref name,
+                path: None
             } if name == "demo"
         ));
     }

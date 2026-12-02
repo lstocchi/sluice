@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod images;
 pub mod inspect;
 pub mod list;

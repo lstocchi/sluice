@@ -34,6 +34,7 @@ use crate::ext4kit::{
 
 use super::guest::GuestControl;
 use super::socket::UnixStream;
+use crate::util::shell_quote;
 
 /// ext4kit's default per-blob limit, in MiB.
 const DEFAULT_MAX_BLOB_MIB: u64 = 100;
@@ -860,24 +861,6 @@ fn render_footer(lines: &mut Vec<String>, label: &str, report: &SnapshotReport) 
     }
 }
 
-/// Quotes a repository path for the shell on the host rendering the
-/// report. The supervisor runs on the same platform as the CLI, so one
-/// form fits the shell the user will paste into: Unix gets single quotes,
-/// which stop `$`, backticks and `"` from expanding; Windows keeps double
-/// quotes, which suit cmd.exe and PowerShell for ordinary paths. A
-/// Windows path containing `$` or a backtick is still ambiguous under
-/// PowerShell, but those are vanishingly rare in a repository path.
-fn shell_quote(path: &str) -> String {
-    #[cfg(unix)]
-    {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    }
-    #[cfg(not(unix))]
-    {
-        format!("\"{}\"", path.replace('"', "\"\""))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,18 +952,5 @@ mod tests {
                 .kind
                 .retryable()
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn footers_single_quote_paths_on_unix() {
-        assert_eq!(shell_quote("/src/$x"), "'/src/$x'");
-        assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn footers_double_quote_paths_on_windows() {
-        assert_eq!(shell_quote("C:/src"), "\"C:/src\"");
     }
 }

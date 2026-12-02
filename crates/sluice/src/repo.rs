@@ -95,6 +95,48 @@ fn validate_label_arg(label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The diff between a label's base and head, restricted to `pathspecs`
+/// when they are not empty.
+///
+/// Full ref names (`refs/ext4kit/<label>/base`) are passed so a branch
+/// with the same name cannot shadow them. `--no-color` keeps the output
+/// pipeable and `--no-ext-diff` ignores a `diff.external` from the user's
+/// config, so the output is always standard unified diff; the caller
+/// prints it as-is. `--literal-pathspecs` keeps a folder named `[drafts]`
+/// or `foo*` from being read as a glob, and `GIT_OPTIONAL_LOCKS=0` keeps a
+/// read-only review from taking index locks.
+pub fn diff_for_label(repo: &Path, label: &str, pathspecs: &[String]) -> Result<String> {
+    validate_label_arg(label)?;
+    let base = format!("refs/ext4kit/{label}/base");
+    let head = format!("refs/ext4kit/{label}/head");
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            &base,
+            &head,
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null());
+    if !pathspecs.is_empty() {
+        command.arg("--");
+        command.args(pathspecs);
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("cannot run git in {}", repo.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git diff failed in {}: {}", repo.display(), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -151,6 +193,44 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Writes `contents` to `name` in `repo` and commits it, returning the
+    /// new head. `name` may be a nested path.
+    pub(crate) fn commit_file(repo: &Path, name: &str, contents: &[u8]) -> String {
+        let path = repo.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+        for args in [
+            vec!["add", name],
+            vec![
+                "-c",
+                "user.name=sluice-test",
+                "-c",
+                "user.email=sluice@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "update",
+            ],
+        ] {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        head_sha(repo)
     }
 
     pub(crate) fn set_ref(repo: &Path, refname: &str, object: &str) {
@@ -217,5 +297,21 @@ pub(crate) mod tests {
         for label in ["../x", "--help", "a b", "a..b", ""] {
             assert!(refs_for_label(Path::new("."), label).is_err(), "{label:?}");
         }
+    }
+
+    #[test]
+    fn pathspecs_are_literal_not_glob_patterns() {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let base = head_sha(&repo);
+        commit_file(&repo, "[drafts]/a.txt", b"a\n");
+        commit_file(&repo, "drafts/b.txt", b"b\n");
+        let head = head_sha(&repo);
+        set_ref(&repo, "refs/ext4kit/demo-3f9a1c/base", &base);
+        set_ref(&repo, "refs/ext4kit/demo-3f9a1c/head", &head);
+
+        let diff = diff_for_label(&repo, "demo-3f9a1c", &["[drafts]".to_owned()]).unwrap();
+        assert!(diff.contains("[drafts]/a.txt"), "{diff}");
+        assert!(!diff.contains("drafts/b.txt"), "{diff}");
     }
 }

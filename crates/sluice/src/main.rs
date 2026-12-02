@@ -100,6 +100,9 @@ fn run() -> Result<()> {
             )?;
             print!("{report}");
         }
+        CliCommand::Diff { name, path } => {
+            print!("{}", commands::diff::run(&ctx, &name, path.as_deref())?);
+        }
         CliCommand::Logs {
             name,
             follow,
