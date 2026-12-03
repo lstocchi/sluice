@@ -157,6 +157,11 @@ pub enum CliCommand {
     Vmm {
         /// Sandbox name.
         name: String,
+
+        /// Boot in recovery mode: mount and unmount the work disk so the
+        /// kernel replays its journal, then power off. Used by `rm`.
+        #[arg(long)]
+        recover: bool,
     },
 }
 
@@ -280,7 +285,21 @@ mod tests {
             CliCommand::Supervisor { ref name } if name == "demo"
         ));
         let cli = Cli::try_parse_from(["sluice", "__vmm", "demo"]).unwrap();
-        assert!(matches!(cli.command, CliCommand::Vmm { ref name } if name == "demo"));
+        assert!(matches!(
+            cli.command,
+            CliCommand::Vmm {
+                ref name,
+                recover: false
+            } if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "__vmm", "demo", "--recover"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Vmm {
+                ref name,
+                recover: true
+            } if name == "demo"
+        ));
     }
 
     #[test]

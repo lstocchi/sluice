@@ -211,6 +211,11 @@ impl SnapshotReport {
     }
 }
 
+/// ext4kit's default per-blob limit for a snapshot, in bytes. `sluice
+/// snapshot` uses it unless `--max-blob-size` overrides it, and `rm`'s
+/// final snapshot always uses it.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 100 * 1024 * 1024;
+
 /// The categories sluice branches on when a snapshot fails as a whole.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotFailureKind {

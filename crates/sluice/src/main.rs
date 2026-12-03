@@ -130,7 +130,7 @@ fn run() -> Result<()> {
             }
         }
         CliCommand::Supervisor { name } => commands::start::run_supervisor(&ctx, &name)?,
-        CliCommand::Vmm { name } => commands::start::run_vmm(&ctx, &name)?,
+        CliCommand::Vmm { name, recover } => commands::start::run_vmm(&ctx, &name, recover)?,
     }
     Ok(())
 }

@@ -21,6 +21,10 @@ sandboxes/<name>/
   supervisor.sock          CLI RPC (AF_UNIX)
   guest.sock               guest channel (libkrun dials it when the guest connects)
   supervisor.pid           PID of the supervisor
+  root.img                 sparse copy of the cached agent image
+  work.img                 ext4kit-tracked work disk
+  work.img.ext4kit-tracked  its tracking sidecar
+  vmm.lock                 exclusive lock held by `__vmm` while it has the disks attached
   gvproxy.yaml             generated egress configuration
   gvproxy.sock             qemu-protocol endpoint libkrun connects to
   gvproxy-services.sock    gvproxy REST/SSE endpoint (used by egress)
@@ -31,6 +35,7 @@ sandboxes/<name>/
     vmm.log                VMM child output
     gvproxy.log            gvproxy output
     egress.log             network decisions (with the REST/SSE client)
+    recovery.log           console and VMM output of `rm`'s recovery boot
 ```
 
 ## RPC
@@ -107,6 +112,49 @@ the reply and written to `supervisor.log` without the value.
 teardown. The guest thaws itself on its power-off path, and its watchdog
 thaws if the host disappears entirely.
 
+## `rm`: the final snapshot and the recovery boot
+
+`rm` is the one command that snapshots without a supervisor. The VM is
+already stopped (a `running` or `starting` sandbox is refused with a
+message to run `sluice stop` first), so there is no guest to freeze and
+no lease to guard. The CLI runs ext4kit with `before_publish` always
+true and renders the per-repository outcomes and review footer. The
+injected-secret scan reads the same values as a supervisor snapshot but
+collects them leniently: a deleted credential file or a missing
+secret-store value is a warning, not a reason to keep the sandbox, and
+neither is read unless at least one repository published.
+
+Before anything touches the disks, `rm` probes `vmm.lock`. Every `__vmm`
+holds it exclusively for its lifetime, so an orphaned VMM — a hard-killed
+supervisor's child, which the state probe cannot see — still shows up and
+blocks the snapshot and the deletion instead of writing the image
+underneath them.
+
+If the stopped image is unclean — the journal holds unreplayed
+transactions (`JournalNotEmpty`) or the superblock still says it is
+mounted (`FreezeLost`) — the snapshot refuses it. Unless
+`--discard-unsnapshotted` was passed, `rm` then spawns
+`sluice __vmm <name> --recover` and waits up to 120 seconds:
+
+1. the VMM child appends `sluice.mode=recover` to the kernel command line
+   and attaches only the two disks and the console (no vsock, no
+   virtio-net, so no gvproxy or supervisor listener is needed);
+2. sluice-guest mounts `/work` — the kernel replays the journal — then
+   unmounts and powers off without starting an agent;
+3. `rm` retries the final snapshot once. A UUID mismatch, a reader error
+   or a budget overrun is surfaced without booting the image.
+
+A final snapshot that still cannot publish keeps the sandbox unless
+`--discard-unsnapshotted` is passed; that flag also skips the recovery
+boot entirely, deleting the tracked work without running guest code.
+Either way the surviving `refs/ext4kit/<label>` refs and their deletion
+commands are printed.
+
+`logs/recovery.log` receives both the VMM's output and the guest console
+of the recovery boot. It is deleted with the sandbox on a successful
+`rm`; it stays on disk only when `rm` aborts after a recovery attempt
+(a retry that still cannot publish, without `--discard-unsnapshotted`).
+
 ## Windows specifics
 
 - **AF_UNIX** is not stable in `std` on Windows, so the supervisor uses
@@ -120,11 +168,12 @@ thaws if the host disappears entirely.
 - **The VMM child is a plain child process.** The Job Object
   (kill-on-close) from D7 is not wired yet; stopping a supervisor kills
   its children, but a hard kill of the supervisor can orphan them.
+  `vmm.lock` covers that gap: an orphan still holds it, so `rm` refuses
+  to touch the disks and a second VMM cannot attach them. The OS releases
+  the lock when the orphan exits.
 
 ## Current limits
 
-- **`rm` has no final snapshot or recovery boot yet.** `sluice rm` still
-  refuses tracked work unless `--discard-unsnapshotted` is passed.
 - **The work disk is found by UUID from the ext4kit sidecar.** The
   transitional `ext4kit create` CLI writes no volume label and does not
   print the filesystem UUID, so the VMM child reads `image_uuid` from the

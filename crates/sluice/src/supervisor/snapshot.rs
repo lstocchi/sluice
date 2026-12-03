@@ -37,8 +37,8 @@ use super::guest::GuestControl;
 use super::socket::UnixStream;
 use crate::util::shell_quote;
 
-/// ext4kit's default per-blob limit, in MiB.
-const DEFAULT_MAX_BLOB_MIB: u64 = 100;
+/// Converts the MiB sizes from `config.toml` and `sluice snapshot` to
+/// bytes.
 const MIB: u64 = 1024 * 1024;
 
 /// How often the driver wakes to check the timeout and the snapshot
@@ -344,7 +344,7 @@ pub fn spawn(mut driver: Driver, reply: UnixStream) {
         // Scan even on a failed run: a partial snapshot can still have
         // published a commit in some repository, and any secret it carries
         // must reach the error text too.
-        let scan = scan_published(&driver, &outcome);
+        let scan = scan_published(outcome.report.as_ref(), &driver.secrets);
         let warnings = scan.render();
         if !warnings.is_empty() {
             for line in &warnings {
@@ -369,19 +369,23 @@ pub fn spawn(mut driver: Driver, reply: UnixStream) {
     });
 }
 
-/// Scans the blobs this run published for the injected secret values.
-fn scan_published(driver: &Driver, outcome: &Outcome) -> secret_scan::Report {
+/// Scans the blobs a run published for the injected secret values.
+///
+/// Shared with `rm`'s final snapshot, which publishes without a guest.
+pub(crate) fn scan_published(
+    report: Option<&SnapshotReport>,
+    secrets: &[SecretValue],
+) -> secret_scan::Report {
     // Nothing worth scanning would match; do not spawn git just to resolve
     // base refs (which would also surface a spurious error on secret-less
     // sandboxes).
-    if !driver
-        .secrets
+    if !secrets
         .iter()
         .any(|secret| secret.value.len() >= secret_scan::MIN_SECRET_BYTES)
     {
         return secret_scan::Report::default();
     }
-    let Some(report) = &outcome.report else {
+    let Some(report) = report else {
         return secret_scan::Report::default();
     };
     let published: Vec<(String, String)> = report
@@ -393,7 +397,7 @@ fn scan_published(driver: &Driver, outcome: &Outcome) -> secret_scan::Report {
         })
         .collect();
     let (refs, errors) = secret_scan::published_repositories(&published, &report.label);
-    let mut scan = secret_scan::scan(&refs, &driver.secrets);
+    let mut scan = secret_scan::scan(&refs, secrets);
     scan.errors.extend(errors);
     scan
 }
@@ -675,7 +679,9 @@ impl Driver {
         let ignore_uuid = self.ignore_uuid;
         let max_blob_bytes = self
             .max_blob_size_mib
-            .map_or(DEFAULT_MAX_BLOB_MIB * MIB, |mib| mib.saturating_mul(MIB));
+            .map_or(crate::ext4kit::DEFAULT_MAX_BLOB_BYTES, |mib| {
+                mib.saturating_mul(MIB)
+            });
         let max_total_bytes = self.max_total_size_mib.map(|mib| mib.saturating_mul(MIB));
         let worker = thread::spawn(move || {
             let outcome = snapshotter.snapshot(SnapshotSpec {
@@ -770,8 +776,9 @@ fn guard_retry(failure: SnapshotFailure, thaw_confirmed: bool, thaw_note: &str) 
 
 /// A report whose repositories refused publication, classified for the
 /// retry policy. A concurrent compare-and-swap is retryable; a
-/// `before_publish` refusal means the lease was lost.
-fn report_failure(report: &SnapshotReport) -> Option<SnapshotFailure> {
+/// `before_publish` refusal means the lease was lost. Shared with `rm`,
+/// whose final snapshot must not treat a partial report as success.
+pub(crate) fn report_failure(report: &SnapshotReport) -> Option<SnapshotFailure> {
     if report.has_concurrent() {
         return Some(SnapshotFailure::new(
             SnapshotFailureKind::Concurrent,
@@ -852,7 +859,7 @@ fn render_failure(label: &str, outcome: &Outcome) -> String {
     lines.join("\n")
 }
 
-fn render_repos(lines: &mut Vec<String>, report: &SnapshotReport) {
+pub(crate) fn render_repos(lines: &mut Vec<String>, report: &SnapshotReport) {
     for repo in &report.repos {
         match &repo.outcome {
             RepoSnapshotOutcome::Published(sha) => {
@@ -874,7 +881,7 @@ fn render_repos(lines: &mut Vec<String>, report: &SnapshotReport) {
     }
 }
 
-fn render_notes(lines: &mut Vec<String>, report: &SnapshotReport) {
+pub(crate) fn render_notes(lines: &mut Vec<String>, report: &SnapshotReport) {
     for gate in &report.gates {
         lines.push(format!(
             "  warning: published despite a failed gate: {gate}"
@@ -891,7 +898,7 @@ fn render_notes(lines: &mut Vec<String>, report: &SnapshotReport) {
 }
 
 /// The commands that review one repository's published work.
-fn render_footer(lines: &mut Vec<String>, label: &str, report: &SnapshotReport) {
+pub(crate) fn render_footer(lines: &mut Vec<String>, label: &str, report: &SnapshotReport) {
     let published: Vec<&RepoSnapshot> = report
         .repos
         .iter()

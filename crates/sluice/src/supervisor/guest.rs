@@ -125,19 +125,75 @@ impl GuestSetup {
             })
             .collect();
         for credential in &self.credentials {
-            values.push(crate::secret_scan::SecretValue::new(
-                credential.path.clone(),
-                credential.contents.clone(),
-            ));
-            let trimmed = trim_line_end(&credential.contents);
-            if trimmed.len() < credential.contents.len() && !trimmed.is_empty() {
-                values.push(crate::secret_scan::SecretValue::new(
-                    credential.path.clone(),
-                    trimmed.to_vec(),
-                ));
-            }
+            push_credential_values(&mut values, &credential.path, &credential.contents);
         }
         values
+    }
+}
+
+/// The injected values that can still be resolved when no guest is
+/// running, for `rm`'s final snapshot.
+///
+/// Unlike [`GuestSetup::prepare`], a missing store value or an unreadable
+/// credential file is a warning rather than a failure: removing a sandbox
+/// must not depend on a credential the user already deleted. Every value
+/// that could be read is still scanned.
+#[must_use]
+pub fn stored_secret_values(
+    sandbox: &Sandbox,
+    secrets: &dyn SecretStore,
+) -> (Vec<crate::secret_scan::SecretValue>, Vec<String>) {
+    let mut values = Vec::new();
+    let mut warnings = Vec::new();
+    for secret in &sandbox.secrets.env {
+        match secrets.get(&secret.store_key) {
+            Ok(Some(value)) => {
+                values.push(crate::secret_scan::SecretValue::new(
+                    secret.key.clone(),
+                    value,
+                ));
+            }
+            Ok(None) => warnings.push(format!(
+                "the value of {} is missing from the secret store; it was not scanned",
+                secret.key
+            )),
+            Err(error) => warnings.push(format!(
+                "cannot read the value of {} from the secret store; it was not scanned: {error:#}",
+                secret.key
+            )),
+        }
+    }
+    for credential in &sandbox.secrets.credentials {
+        match std::fs::read(&credential.host) {
+            Ok(contents) => {
+                push_credential_values(&mut values, &credential.guest, &contents);
+            }
+            Err(error) => warnings.push(format!(
+                "cannot read the credential file {}; it was not scanned: {error}",
+                credential.host
+            )),
+        }
+    }
+    (values, warnings)
+}
+
+/// Adds a credential file's contents, verbatim and with trailing line
+/// endings trimmed, to a scan list.
+fn push_credential_values(
+    values: &mut Vec<crate::secret_scan::SecretValue>,
+    label: &str,
+    contents: &[u8],
+) {
+    values.push(crate::secret_scan::SecretValue::new(
+        label.to_owned(),
+        contents.to_vec(),
+    ));
+    let trimmed = trim_line_end(contents);
+    if trimmed.len() < contents.len() && !trimmed.is_empty() {
+        values.push(crate::secret_scan::SecretValue::new(
+            label.to_owned(),
+            trimmed.to_vec(),
+        ));
     }
 }
 
@@ -749,6 +805,62 @@ mod tests {
         assert_eq!(
             read_frame::<Message>(&mut reader).unwrap(),
             Some(Message::PowerOff)
+        );
+    }
+
+    #[test]
+    fn the_final_snapshot_collects_values_leniently() {
+        use crate::state::{CredentialRef, EnvSecret};
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        sandbox.secrets.env.push(EnvSecret {
+            key: "PRESENT".to_owned(),
+            store_key: "sandbox/demo/env/PRESENT".to_owned(),
+        });
+        sandbox.secrets.env.push(EnvSecret {
+            key: "MISSING".to_owned(),
+            store_key: "sandbox/demo/env/MISSING".to_owned(),
+        });
+        let store = InMemorySecretStore::new();
+        store
+            .put("sandbox/demo/env/PRESENT", b"value-1234")
+            .unwrap();
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let credential = temp.path().join("credentials.json");
+        std::fs::write(&credential, b"{\"token\":\"abc\"}\r\n").unwrap();
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&credential).unwrap(),
+            guest: "/run/sluice/claude/.credentials.json".to_owned(),
+        });
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&temp.path().join("gone.json")).unwrap(),
+            guest: "/run/sluice/claude/gone.json".to_owned(),
+        });
+
+        let (values, warnings) = stored_secret_values(&sandbox, &store);
+        assert!(
+            values
+                .iter()
+                .any(|value| value.label == "PRESENT" && value.value == b"value-1234")
+        );
+        // The credential is scanned verbatim and with its line ending
+        // trimmed; the unreadable file is skipped.
+        assert_eq!(
+            values
+                .iter()
+                .filter(|value| value.label.ends_with(".credentials.json"))
+                .count(),
+            2
+        );
+        assert_eq!(values.len(), 3);
+        assert!(
+            warnings.iter().any(|w| w.contains("MISSING")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("gone.json")),
+            "{warnings:?}"
         );
     }
 

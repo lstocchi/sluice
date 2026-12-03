@@ -19,21 +19,23 @@ sluice diff demo
 ## Status
 
 This repository contains the workspace, configuration, sandbox state,
-secret store, the `new`/`list`/`inspect`/`rm` skeleton, the image cache,
+secret store, the `new`/`list`/`inspect`/`rm` commands, the image cache,
 `preflight`, the egress policy, the guest-side binary (`sluice-guest`)
 with its protocol, the per-sandbox supervisor with
-`start`/`stop`/`logs`, and the snapshot loop with `snapshot` and `diff`.
-`start` boots the microVM with libkrun, the supervisor runs the guest
-channel that starts the agent and streams its output, and `snapshot`
-freezes the guest, publishes the work to `refs/ext4kit/<label>/head` and
-scans it for injected secrets.
+`start`/`stop`/`logs`, and the snapshot loop with `snapshot`, `diff`, and
+`rm`'s final snapshot and recovery boot. `start` boots the microVM with
+libkrun, the supervisor runs the guest channel that starts the agent and
+streams its output, and `snapshot` freezes the guest, publishes the work
+to `refs/ext4kit/<label>/head` and scans it for injected secrets. `rm`
+snapshots a stopped sandbox one last time (booting it once to replay a
+crashed journal when needed) before deleting it.
 
 | Area | State |
 |---|---|
 | Workspace, config, state layout, labels | implemented |
 | DPAPI secret store | implemented on Windows; Unix keychain is pending |
 | `new`, `list`, `inspect` | implemented |
-| `rm` | implemented, except the final snapshot and recovery boot |
+| `rm` | implemented: final snapshot, recovery boot, surviving-refs report |
 | `images list`, `images pull`, `preflight` | implemented |
 | egress allowlist policy + gvproxy config | implemented (startup enforcement via gvproxy; runtime add/remove is pending) |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
@@ -104,9 +106,10 @@ $XDG_STATE_HOME/sluice/sandboxes/<name>/
   work.img                               # ext4kit-tracked work disk
   work.img.ext4kit-tracked
   root.img                               # sparse copy of the cached agent image
+  vmm.lock                               # held by `__vmm` while it has the disks open
   guest.sock                             # guest channel while the supervisor runs
   gvproxy.sock, gvproxy-services.sock    # gvproxy endpoints while it runs
-  logs/                                  # console, agent, vmm, supervisor, gvproxy, egress
+  logs/                                  # console, agent, vmm, supervisor, gvproxy, egress, recovery
 $XDG_STATE_HOME/sluice/secrets/          # DPAPI-protected values (Windows)
 $XDG_RUNTIME_DIR/sluice/sandboxes/<name>/supervisor.pid
 ```
@@ -137,7 +140,7 @@ sluice logs demo --follow
 sluice snapshot demo                       # freeze → ext4kit → thaw
 sluice diff demo                           # git diff base..head
 sluice stop demo
-sluice rm demo --discard-unsnapshotted     # until the final snapshot lands
+sluice rm demo                             # final snapshot, recovery boot if needed
 ```
 
 `images pull` imports through ext4kit's `create --from`: an image already
