@@ -31,6 +31,52 @@ The anchors and the escaped dots are the point. An unanchored
 unescaped `.` would match any character. Sluice never hands a user string
 to gvproxy as a regex.
 
+## Runtime changes
+
+`sluice egress add|rm|ls <name> [<domain>]` inspects or changes the
+sandbox's allowlist through gvproxy's REST API on
+`gvproxy-services.sock`. The supervisor owns that socket, so the CLI
+sends an RPC and never dials gvproxy itself. `remove` and `list` are
+accepted as aliases for `rm` and `ls`.
+
+```sh
+sluice egress ls demo
+sluice egress add demo registry.npmjs.org
+sluice egress rm demo registry.npmjs.org
+```
+
+- **Runtime entries are plain names.** The API has no wildcard or regex
+  form: adding `example.com` allows `example.com` and all its subdomains.
+  A `*.` prefix is refused with a hint to drop it. `*` (which would turn
+  the filter off) stays a config decision in the agent's `egress` list,
+  because a one-off command should not silently open the sandbox.
+- **Additions last until the sandbox stops.** The generated config from
+  the agent's `egress` list is what `start` applies again.
+- **Config entries cannot be removed at runtime.** gvproxy only removes
+  dynamic entries, so `rm` of a domain that only appears in
+  `outboundAllow` comes back as "not found in dynamic allowlist"; `ls`
+  shows the two sources separately:
+
+  ```
+  egress filtering: enforced
+    runtime: registry.npmjs.org
+    config:  ^api\.anthropic\.com$
+  ```
+- **Runtime changes require an active policy and a live VM.** An empty
+  `egress` list or `*` leaves filtering off, and `add`/`rm` are refused:
+  turning enforcement on or off is the agent's `egress` decision, so it
+  takes a config change and a restart. Mutations also require the VM to
+  be `starting` or `running`; after a power-off or a crash the supervisor
+  and its gvproxy are still alive, but a runtime entry would change
+  nothing. `ls` stays available either way. An active policy always has
+  at least one config entry, and config entries cannot be removed at
+  runtime, so `rm` can never empty the allowlist or turn enforcement off.
+
+At startup the supervisor probes `GET /services/filter/allowlist` before
+it starts the VM whenever the policy has entries. A gvproxy that lacks
+the #687 API answers 404, and the supervisor refuses to boot rather than
+run an agent with the filter silently missing.
+
 ## Limits
 
 - **HTTPS on 443 only.** Git over SSH, plain HTTP mirrors and other ports
@@ -41,7 +87,7 @@ to gvproxy as a regex.
 - **No host loopback, LAN or other sandboxes.** The generated config has
   an empty NAT table and no gateway virtual IPs, and libkrun's TSI is
   off, so gvproxy is the VM's only network path. These are e2e
-  assertions once the VMM exists.
+  assertions against a booted VM.
 - **Stock gvproxy cannot express an empty NAT table**: it replaces an
   empty map with a host-loopback default. Sluice needs the #687 build (or
   the change requested in review) that honors an explicit empty table.
