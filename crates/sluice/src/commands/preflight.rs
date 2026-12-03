@@ -119,7 +119,6 @@ pub fn run(ctx: &Context) -> Report {
         config_check(ctx),
         git_check(),
         ext4kit_check(ctx),
-        libkrun_check(),
         gvproxy_check(),
         egress_check(ctx),
         secrets_check(),
@@ -211,34 +210,6 @@ fn ext4kit_check(ctx: &Context) -> Check {
         (Err(error), _) | (_, Err(error)) => {
             Check::new("ext4kit", Status::Fail, format!("{error:#}"))
         }
-    }
-}
-
-fn libkrun_check() -> Check {
-    if let Some(path) = std::env::var_os("SLUICE_LIBKRUN")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-    {
-        return Check::new(
-            "libkrun",
-            Status::Ok,
-            format!("{} (from SLUICE_LIBKRUN)", path.display()),
-        );
-    }
-    match find_in_search_path(LIBKRUN_NAMES) {
-        Some(path) => Check::new(
-            "libkrun",
-            Status::Ok,
-            format!(
-                "{}; the VMM child loads it in step 4 and reports the version then",
-                path.display()
-            ),
-        ),
-        None => Check::new(
-            "libkrun",
-            Status::Warn,
-            "libkrun 2.0 not found; `sluice start` will need it (step 4)",
-        ),
     }
 }
 
@@ -355,13 +326,6 @@ fn sandboxes_check(ctx: &Context) -> Check {
 }
 
 #[cfg(windows)]
-const LIBKRUN_NAMES: &[&str] = &["libkrun.dll", "libkrun-2.dll", "krun.dll"];
-#[cfg(target_os = "macos")]
-const LIBKRUN_NAMES: &[&str] = &["libkrun.dylib", "libkrun.2.dylib"];
-#[cfg(all(unix, not(target_os = "macos")))]
-const LIBKRUN_NAMES: &[&str] = &["libkrun.so", "libkrun.so.2"];
-
-#[cfg(windows)]
 const GVPROXY_NAMES: &[&str] = &["gvproxy.exe", "gvproxy"];
 #[cfg(not(windows))]
 const GVPROXY_NAMES: &[&str] = &["gvproxy"];
@@ -410,7 +374,6 @@ mod tests {
             "config",
             "git",
             "ext4kit",
-            "libkrun",
             "gvproxy",
             "egress",
             "secrets",
@@ -465,14 +428,11 @@ mod tests {
     fn search_paths_find_libraries_and_ignore_missing_ones() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().to_path_buf();
+        assert_eq!(find_in_dirs(&["gvproxy"], std::slice::from_ref(&dir)), None);
+        std::fs::write(dir.join("gvproxy"), b"x").unwrap();
         assert_eq!(
-            find_in_dirs(&["libkrun.dll"], std::slice::from_ref(&dir)),
-            None
-        );
-        std::fs::write(dir.join("libkrun.dll"), b"x").unwrap();
-        assert_eq!(
-            find_in_dirs(&["libkrun.dll"], std::slice::from_ref(&dir)),
-            Some(dir.join("libkrun.dll"))
+            find_in_dirs(&["gvproxy"], std::slice::from_ref(&dir)),
+            Some(dir.join("gvproxy"))
         );
     }
 }

@@ -1,28 +1,45 @@
-//! The VMM child boundary and the exit-code table from D7.
+//! The VMM child and the exit-code table from D7.
 //!
 //! A VM is a separate process because libkrun's `run` takes over its
-//! process. The supervisor reads the child's exit status to tell power-off,
-//! reboot and a crash apart.
+//! process and exits it when the guest stops. The supervisor reads the
+//! child's exit status to tell power-off, reboot and a crash apart.
 //!
-//! The libkrun 2.0 binding itself is the next change. Until it lands the
-//! child reports what it would configure and exits non-zero, which the
-//! table correctly classifies as a crash.
+//! The child configures libkrun from `sandbox.toml` and boots the two raw
+//! disks: the untracked root disk the agent's runtime lives on and the
+//! ext4kit-tracked work disk at `/work`. The disks are attached directly,
+//! never behind an overlay, and libkrun's TSI stays off so gvproxy is the
+//! only network path. The guest finds the work disk by the UUID the
+//! tracking sidecar records, not by device order.
 
 use anyhow::{Context as _, Result, bail};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 
+use sluice_proto::GUEST_VSOCK_PORT;
+
+use crate::ext4kit::tracked_image_uuid;
 use crate::paths::SluiceHome;
 use crate::state::Sandbox;
 
 /// The exit code a guest reboot produces. Chosen inside the u8 range
 /// `krun_set_reset_exit_code` accepts and outside 0 and 1.
 pub const RESET_EXIT_CODE: i32 = 75;
+
+/// The guest's own vsock CID; the host is CID 2 (`VSOCK_HOST_CID`).
+const GUEST_CID: u64 = 3;
+
+/// The virtio-net MAC. Every sandbox has its own gvproxy, so one fixed
+/// locally administered address is enough.
+const GUEST_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0x51, 0x0c, 0x01];
+
+/// Where sluice-guest is installed in the root disk image. The base image
+/// spec makes it the guest's init, so the kernel runs it as PID 1.
+const GUEST_INIT: &str = "/sbin/init";
 
 /// What a VMM child exit means (the D7 table).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,22 +179,194 @@ impl VmmRunner for ExternalVmm {
     }
 }
 
-/// The hidden `__vmm` child. The libkrun binding is the next change, so
-/// this reports the planned configuration and fails.
+/// Everything the VMM child will hand to libkrun, derived from
+/// `sandbox.toml` and the state layout. Kept separate from the libkrun
+/// calls so the configuration is unit-tested without a VM.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VmPlan {
+    pub root_disk: PathBuf,
+    pub work_disk: PathBuf,
+    /// The gvproxy qemu-protocol endpoint the virtio-net device uses.
+    pub net_socket: PathBuf,
+    /// Where the supervisor listens for the guest channel.
+    pub guest_socket: PathBuf,
+    pub console_log: PathBuf,
+    pub vcpus: u8,
+    pub memory_mib: u32,
+    /// Appended to libkrunfw's default command line.
+    pub cmdline: String,
+}
+
+impl VmPlan {
+    /// Builds the plan for `sandbox`. The work disk's UUID comes from the
+    /// ext4kit tracking sidecar, because `sluice new` creates every work
+    /// disk with `--track`.
+    pub fn build(home: &SluiceHome, sandbox: &Sandbox) -> Result<Self> {
+        // The label is interpolated into the kernel command line, whose
+        // parser splits on whitespace: anything outside the ref-safe set
+        // could add arguments such as a different `init=`. `Sandbox::load`
+        // already rejects such a label, but this is the point where it
+        // reaches the kernel.
+        crate::state::validate_label(&sandbox.label)
+            .with_context(|| format!("sandbox '{}' has an unusable label", sandbox.name))?;
+        let work_disk = home.work_image(&sandbox.name);
+        let uuid = tracked_image_uuid(&home.work_sidecar(&sandbox.name)).with_context(|| {
+            format!(
+                "the work disk of sandbox '{}' cannot be identified",
+                sandbox.name
+            )
+        })?;
+        // The ext4kit records a UUID but no volume label yet, so the guest
+        // is told the UUID. `root=` and `rootfstype=` are appended after
+        // libkrunfw's virtiofs defaults and win as the later values.
+        let cmdline = format!(
+            "root=/dev/vda rootfstype=ext4 rw init={GUEST_INIT} \
+             sluice.sandbox={} sluice.vsock_port={GUEST_VSOCK_PORT} sluice.work_uuid={uuid}",
+            sandbox.label
+        );
+        Ok(Self {
+            root_disk: home.root_image(&sandbox.name),
+            work_disk,
+            net_socket: home.gvproxy_qemu_socket(&sandbox.name),
+            guest_socket: home.guest_socket(&sandbox.name),
+            console_log: home.console_log(&sandbox.name),
+            vcpus: sandbox.resources.cpu,
+            memory_mib: sandbox.resources.mem_mib,
+            cmdline,
+        })
+    }
+}
+
+/// The hidden `__vmm` child: configures libkrun, boots the guest and never
+/// returns. libkrun exits the process when the guest powers off (0) or
+/// resets (`RESET_EXIT_CODE`), which is the supervisor's whole interface.
 pub fn run(home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
-    let root = home.root_image(&sandbox.name);
-    let work = home.work_image(&sandbox.name);
-    let qemu = home.gvproxy_qemu_socket(&sandbox.name);
-    bail!(
-        "the libkrun 2.0 VMM child is not wired yet (next change). \
-         Planned configuration: root disk {} (raw, read sharing), work disk {} (raw, never an overlay), \
-         vsock TSI off, one virtio-net on unix stream {}, reset exit code {}, \
-         disks and resources from sandbox.toml",
-        root.display(),
-        work.display(),
-        qemu.display(),
-        RESET_EXIT_CODE
+    // libkrun logs through the `log` crate; warnings go to stderr, which
+    // the supervisor captures in vmm.log (RUST_LOG does not override it).
+    let _ = krun::init_log(
+        None,
+        krun::LogLevel::Warn,
+        krun::LogStyle::Auto,
+        krun::LogOptions::NO_ENV,
+    );
+    let plan = VmPlan::build(home, sandbox)?;
+    eprintln!(
+        "sluice: booting sandbox '{}': root {}, work {}, {} vCPU, {} MiB",
+        sandbox.name,
+        plan.root_disk.display(),
+        plan.work_disk.display(),
+        plan.vcpus,
+        plan.memory_mib
+    );
+
+    let mut payload = krun::Payload::load_krunfw().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot load libkrunfw (libkrunfw.dll/libkrunfw.so.6, ABI 6): {error}; \
+             install libkrunfw for the host"
+        )
+    })?;
+    payload.append_cmdline(&plan.cmdline);
+
+    let mut root = krun::BlockDevice::new("root", utf8(&plan.root_disk)?, krun::DiskFormat::Raw)
+        .map_err(|error| anyhow::anyhow!("cannot attach {}: {error}", plan.root_disk.display()))?;
+    root.set_read_only(false);
+    let mut work = krun::BlockDevice::new("work", utf8(&plan.work_disk)?, krun::DiskFormat::Raw)
+        .map_err(|error| anyhow::anyhow!("cannot attach {}: {error}", plan.work_disk.display()))?;
+    work.set_read_only(false);
+
+    // No TSI: guest INET sockets must go through gvproxy and its filter.
+    let mut vsock = krun::VsockDevice::new(GUEST_CID, krun::TsiFlags::empty())
+        .map_err(|error| anyhow::anyhow!("cannot create the vsock device: {error}"))?;
+    // `false`: the guest connects out, and libkrun dials the supervisor's
+    // unix socket at this path.
+    vsock.add_unix_port(GUEST_VSOCK_PORT, utf8(&plan.guest_socket)?, false);
+
+    let net = krun::NetDevice::new_unixstream_path(
+        "net0",
+        utf8(&plan.net_socket)?,
+        &GUEST_MAC,
+        0,
+        krun::NetFlags::empty(),
     )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "cannot attach the gvproxy endpoint {}: {error}",
+            plan.net_socket.display()
+        )
+    })?;
+
+    // The console descriptors are borrowed by libkrun and must stay open
+    // for the VM's lifetime, so the files live here until `run` exits the
+    // process. The supervisor creates `logs/` before it spawns this child,
+    // so the parent directory exists.
+    let console_log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&plan.console_log)
+        .with_context(|| format!("cannot open the console log {}", plan.console_log.display()))?;
+    let console_errors = console_log.try_clone().with_context(|| {
+        format!(
+            "cannot duplicate the console log {}",
+            plan.console_log.display()
+        )
+    })?;
+    let console = console_device(&console_log, &console_errors)?;
+
+    let mut devices = krun::MmioDeviceManager::new();
+    devices.add(root);
+    devices.add(work);
+    devices.add(vsock);
+    devices.add(net);
+    devices.add(console);
+
+    let builder = krun::VmmBuilder::new()
+        .vcpus(plan.vcpus)
+        .map_err(|error| anyhow::anyhow!("cannot set {} vCPUs: {error}", plan.vcpus))?
+        .ram_mib(plan.memory_mib)
+        .map_err(|error| anyhow::anyhow!("cannot set {} MiB of RAM: {error}", plan.memory_mib))?;
+    let reset = u8::try_from(RESET_EXIT_CODE).expect("the reset code fits in a u8");
+    let vmm = builder
+        .payload(payload)
+        .devices(devices)
+        .reset_exit_code(reset)
+        .build()
+        .map_err(|error| anyhow::anyhow!("cannot build the VM: {error}"))?;
+
+    // Only a guest power-off or reset returns from libkrun, and both exit
+    // the process. A return here means the event loop died.
+    vmm.run();
+    bail!("libkrun's event loop stopped before the guest powered off")
+}
+
+fn utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))
+}
+
+/// Builds the console device around the open console log. The descriptors
+/// are borrowed; the caller keeps the files alive for the VM's lifetime.
+fn console_device<'a>(
+    log: &'a std::fs::File,
+    errors: &'a std::fs::File,
+) -> Result<krun::ConsoleDevice<'a>> {
+    let mut console = krun::ConsoleDevice::builder();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        console
+            .add_default_console(None, Some(log.as_fd()), Some(errors.as_fd()))
+            .map_err(|error| anyhow::anyhow!("cannot attach the console: {error}"))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+        console
+            .add_default_console(None, Some(log.as_handle()), Some(errors.as_handle()))
+            .map_err(|error| anyhow::anyhow!("cannot attach the console: {error}"))?;
+    }
+    console
+        .build()
+        .map_err(|error| anyhow::anyhow!("cannot build the console: {error}"))
 }
 
 /// A VMM runner for runtime tests: records starts and lets the test raise
@@ -239,6 +428,7 @@ impl VmmRunner for FakeVmm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::fixture_with_sandbox;
 
     #[test]
     fn the_exit_code_table_matches_d7() {
@@ -253,5 +443,57 @@ mod tests {
     fn the_reset_code_is_inside_the_uint8_range() {
         assert!(u8::try_from(RESET_EXIT_CODE).is_ok());
         assert_ne!(RESET_EXIT_CODE, 0);
+    }
+
+    #[test]
+    fn the_plan_names_both_disks_the_network_and_the_guest_channel() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let uuid = "6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7";
+        std::fs::write(
+            fixture.home.work_sidecar("demo"),
+            format!(r#"{{"version":1,"image_uuid":"{uuid}"}}"#),
+        )
+        .unwrap();
+
+        let plan = VmPlan::build(&fixture.home, &sandbox).unwrap();
+        assert_eq!(plan.root_disk, fixture.home.root_image("demo"));
+        assert_eq!(plan.work_disk, fixture.home.work_image("demo"));
+        assert_eq!(plan.net_socket, fixture.home.gvproxy_qemu_socket("demo"));
+        assert_eq!(plan.guest_socket, fixture.home.guest_socket("demo"));
+        assert_eq!(plan.console_log, fixture.home.console_log("demo"));
+        assert_eq!(plan.vcpus, sandbox.resources.cpu);
+        assert_eq!(plan.memory_mib, sandbox.resources.mem_mib);
+        for expected in [
+            "root=/dev/vda",
+            "rootfstype=ext4",
+            "init=/sbin/init",
+            &format!("sluice.sandbox={}", sandbox.label),
+            &format!("sluice.vsock_port={GUEST_VSOCK_PORT}"),
+            &format!("sluice.work_uuid={uuid}"),
+        ] {
+            assert!(plan.cmdline.contains(expected), "{}", plan.cmdline);
+        }
+    }
+
+    #[test]
+    fn a_label_that_could_split_the_kernel_command_line_is_refused() {
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        // A hand-edited sandbox.toml could carry this; the kernel parser
+        // would otherwise see `sluice.sandbox=demo` and an `init=` override.
+        sandbox.label = "demo 3f9a1c init=/bin/sh".to_owned();
+        let error = VmPlan::build(&fixture.home, &sandbox).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("unusable label"), "{text}");
+    }
+
+    #[test]
+    fn a_plan_without_a_sidecar_says_how_to_fix_it() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let error = VmPlan::build(&fixture.home, &sandbox).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("--track"), "{text}");
     }
 }

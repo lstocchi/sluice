@@ -2,27 +2,28 @@
 
 Sluice is a Rust workspace with two binaries (`sluice`, `sluice-guest`)
 and one shared types crate (`sluice-proto`). The supervisor and VMM child
-entry points will be added to the `sluice` binary.
+entry points live in the `sluice` binary.
 
-## Process model (target, not all built yet)
+## Process model
 
 ```
 sluice CLI ──unix socket──▶ supervisor (one per sandbox)
                               ├── gvproxy child (user-mode NAT + #687 filter)
-                              ├── vsock channel ──▶ sluice-guest (PID 1 in guest)
-                              └── VMM child (libkrun; krun_start_enter never returns)
+                              ├── guest channel ──▶ sluice-guest (PID 1 in guest)
+                              └── VMM child (libkrun; its run() never returns)
 ```
 
 The CLI never freezes the guest and never owns a snapshot: it sends an
 RPC. A Ctrl-C on the CLI therefore cannot leave `/work` frozen. The VMM
-is a **separate process** because `krun_start_enter` takes over its
-process; its exit code distinguishes power-off (0), reboot (the reset
-code) and a crash (anything else).
+is a **separate process** because libkrun's `run` takes over its process;
+its exit code distinguishes power-off (0), reboot (the reset code) and a
+crash (anything else).
 
-The supervisor exists: it owns gvproxy, the local socket, the logs and the
-VMM child's exit code. The VMM child itself is still a stub that prints
-the configuration it will build; the libkrun 2.0 binding is the next
-change. `LocalProbe` asks the socket, and falls back to a PID check.
+The supervisor owns gvproxy, the local socket, the logs, the VMM child's
+exit code and the guest channel. The VMM child links libkrun 2.0 as a
+crate and boots the two raw disks; the guest connects out over virtio-vsock,
+which libkrun bridges to the unix socket the supervisor listens on.
+`LocalProbe` asks the socket, and falls back to a PID check.
 
 ## Modules
 
@@ -38,7 +39,7 @@ change. `LocalProbe` asks the socket, and falls back to a PID check.
 | `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
 | `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
 | `ext4kit` | the `WorkDiskBuilder` and `ImagePuller` boundaries over ext4kit; test fakes |
-| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child and VMM boundary |
+| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel and the VMM child |
 | `context` | assembles the real dependencies once per CLI invocation |
 | `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `logs`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
@@ -46,23 +47,29 @@ change. `LocalProbe` asks the socket, and falls back to a PID check.
 
 ## Boundaries
 
-**ext4kit owns the image and its sidecar.** Sluice never reads either.
-ext4kit is a library dependency: create, snapshot and OCI import go
-through `ext4kit::tracked`. Until those entry points are available, `new`
-and `images pull` use a temporary CLI adapter. The `WorkDiskBuilder` and
-`ImagePuller` traits are the seams that switch to the library calls
-without touching the commands.
+**ext4kit owns the image and its sidecar.** Sluice never reads either,
+with one temporary exception: the VMM child reads `image_uuid` from
+`<work>.ext4kit-tracked` to tell the guest which disk to mount, because
+the CLI does not print the UUID yet. When the ext4kit library returns
+`fs_uuid` from `tracked::create`, `new` records it in `sandbox.toml` and
+the read goes away. ext4kit is a library dependency: create, snapshot and
+OCI import go through `ext4kit::tracked`. Until those entry points are
+available, `new` and `images pull` use a temporary CLI adapter. The
+`WorkDiskBuilder` and `ImagePuller` traits are the seams that switch to
+the library calls without touching the commands.
 
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
 
 **The supervisor owns the children.** `sluice start` spawns a detached
-`__supervisor`; the supervisor writes `gvproxy.yaml`, starts gvproxy, then
-starts a VMM child and classifies its exit code (0 power-off, 75 reboot,
-anything else crash). `sluice stop` is an RPC so a CLI Ctrl-C cannot leave
-children behind. `list`/`inspect` probe the socket with a short timeout.
-See [supervisor.md](supervisor.md).
+`__supervisor`; the supervisor writes `gvproxy.yaml`, starts gvproxy,
+binds the guest-channel socket, starts a VMM child and classifies its exit
+code (0 power-off, 75 reboot, anything else crash). It serves the guest
+channel: handshake, credentials, `StartAgent`, log streaming and
+`PowerOff`. `sluice stop` is an RPC so a CLI Ctrl-C cannot leave children
+behind. `list`/`inspect` probe the socket with a short timeout. See
+[supervisor.md](supervisor.md).
 
 **Egress is generated, not passed through.** Every `egress` entry is
 validated as a DNS name, lower-cased, escaped and anchored; a leading
@@ -115,6 +122,6 @@ Unix build refuses to store rather than falling back to plaintext.
   argument.
 - **Preflight distinguishes "not yet" from "broken".** A failure means an
   implemented command cannot work (git, ext4kit, writable state). A piece
-  that arrives in a later step (libkrun, gvproxy filter) is a warning
-  naming that step; the hypervisor is left to libkrun, which surfaces it
-  when the VMM child starts.
+  that arrives in a later step (the gvproxy filter) is a warning naming
+  that step; a missing libkrunfw surfaces from libkrun when the VMM
+  child boots, with its own ABI check.

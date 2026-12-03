@@ -22,8 +22,9 @@ This repository contains the workspace, configuration, sandbox state,
 secret store, the `new`/`list`/`inspect`/`rm` skeleton, the image cache,
 `preflight`, the egress policy, the guest-side binary (`sluice-guest`)
 with its protocol, and the per-sandbox supervisor with
-`start`/`stop`/`logs`. It builds and is unit-tested, but it does not boot
-a VM yet: the libkrun 2.0 VMM child is the next change.
+`start`/`stop`/`logs`. `start` boots the microVM with libkrun, and the
+supervisor runs the guest channel that starts the agent and streams its
+output. Snapshots and `diff` are the next change.
 
 | Area | State |
 |---|---|
@@ -31,12 +32,13 @@ a VM yet: the libkrun 2.0 VMM child is the next change.
 | DPAPI secret store | implemented on Windows; Unix keychain is pending |
 | `new`, `list`, `inspect`, `rm` | implemented (no final snapshot in `rm` yet) |
 | `images list`, `images pull`, `preflight` | implemented |
-| egress allowlist policy + gvproxy config | implemented (enforcement is wired by the supervisor, next) |
+| egress allowlist policy + gvproxy config | implemented (startup enforcement via gvproxy; runtime add/remove is pending) |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
-| `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM, not yet launched |
+| `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM |
 | supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
-| libkrun 2.0 VMM child | stub: prints its planned configuration and exits |
-| guest channel wiring, snapshots, `diff` | pending |
+| libkrun 2.0 VMM child (raw disks, vsock, virtio-net, console) | implemented |
+| guest channel (handshake, credentials, agent start, log streaming) | implemented |
+| snapshots, freeze/thaw RPC, `diff` | pending |
 
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
@@ -52,6 +54,13 @@ lifecycle in [docs/supervisor.md](docs/supervisor.md).
   `sluice new` and `sluice images pull`: until the library's tracked API
   is available, both run the binary from `PATH` or
   `SLUICE_EXT4KIT=/path/to/ext4kit`
+- **libkrun 2.0**, linked as the Rust crate. It is a local-checkout
+  dependency (`../../containers/libkrun/src/libkrun`) until libkrun v2
+  is published, the same way krunai tracks it.
+- **libkrunfw ABI 6** (`libkrunfw.dll`, `libkrunfw.so.6` or
+  `libkrunfw.6.dylib`) on the loader path: the VMM child loads the guest
+  kernel from it at boot, and libkrun reports a missing or mismatched
+  library when the child starts.
 - git, for repository discovery and the refs printed by `sluice rm`
 - a local Podman or Docker engine is optional: `sluice images pull`
   imports an image that is already present there without using the
@@ -90,6 +99,9 @@ $XDG_STATE_HOME/sluice/sandboxes/<name>/
   work.img                               # ext4kit-tracked work disk
   work.img.ext4kit-tracked
   root.img                               # sparse copy of the cached agent image
+  guest.sock                             # guest channel while the supervisor runs
+  gvproxy.sock, gvproxy-services.sock    # gvproxy endpoints while it runs
+  logs/                                  # console, agent, vmm, supervisor, gvproxy, egress
 $XDG_STATE_HOME/sluice/secrets/          # DPAPI-protected values (Windows)
 $XDG_RUNTIME_DIR/sluice/sandboxes/<name>/supervisor.pid
 ```
@@ -113,7 +125,7 @@ sluice preflight                          # platform, tools, state
 sluice images pull claude-code            # import into the image cache
 sluice images list
 sluice new demo --agent claude-code --folder C:/src
-sluice start demo                          # needs the libkrun binding (next)
+sluice start demo                          # boots the VM and starts the agent
 sluice list
 sluice inspect demo
 sluice logs demo --follow

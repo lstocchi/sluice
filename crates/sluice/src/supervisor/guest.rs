@@ -1,0 +1,646 @@
+//! The supervisor's half of the guest channel.
+//!
+//! The guest connects out over vsock; libkrun maps that connection to the
+//! unix socket the supervisor listens on. Each accepted connection is
+//! handed to a thread that runs the versioned handshake, sends the boot
+//! configuration and credentials, starts the agent, and then forwards
+//! guest events to the supervisor while a writer thread carries requests
+//! the other way.
+//!
+//! Connections are numbered: a reboot replaces the guest, and a late event
+//! from the old connection must not touch the new one's state.
+
+use anyhow::{Context as _, Result, bail};
+use sluice_proto::{
+    AgentSpec, GuestMode, LogStream, Message, PROTOCOL_VERSION, read_frame, write_frame,
+};
+use std::io::BufReader;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::time::Duration;
+
+use crate::config::AgentConfig;
+use crate::secrets::SecretStore;
+use crate::state::Sandbox;
+
+use super::socket::UnixStream;
+
+/// How long the guest has to send `Hello` once connected.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A credential file to place on the guest tmpfs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestCredential {
+    pub path: String,
+    pub contents: Vec<u8>,
+}
+
+/// What the supervisor sends the guest at boot. Prepared once per
+/// supervisor so a reboot can hand the same configuration to the new
+/// guest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestSetup {
+    /// The sandbox label the guest echoes in `Hello`.
+    pub label: String,
+    pub agent: AgentSpec,
+    pub workdirs: Vec<String>,
+    pub credentials: Vec<GuestCredential>,
+}
+
+impl GuestSetup {
+    /// Collects the agent command, mapped targets, environment values and
+    /// credential files. Secret values are read here, not at handshake
+    /// time, so a missing secret fails `start` instead of leaving a booted
+    /// VM without its credentials.
+    pub fn prepare(
+        sandbox: &Sandbox,
+        agent: &AgentConfig,
+        secrets: &dyn SecretStore,
+    ) -> Result<Self> {
+        if agent.command.is_empty() || agent.command[0].is_empty() {
+            bail!("agents.{} has an empty command", sandbox.agent);
+        }
+        let Some(folder) = sandbox.folders.first() else {
+            bail!("sandbox '{}' maps no folders", sandbox.name);
+        };
+        let mut env = Vec::with_capacity(sandbox.secrets.env.len());
+        for secret in &sandbox.secrets.env {
+            let value = secrets.get(&secret.store_key)?.with_context(|| {
+                format!(
+                    "the value of {} is missing from the secret store; \
+                     set it again with `sluice new`",
+                    secret.key
+                )
+            })?;
+            let value = String::from_utf8(value)
+                .with_context(|| format!("the value of {} is not valid UTF-8", secret.key))?;
+            env.push((secret.key.clone(), value));
+        }
+        let mut credentials = Vec::with_capacity(sandbox.secrets.credentials.len());
+        for credential in &sandbox.secrets.credentials {
+            let contents = std::fs::read(&credential.host).with_context(|| {
+                format!(
+                    "cannot read the credential file {}; log in on the host first",
+                    credential.host
+                )
+            })?;
+            credentials.push(GuestCredential {
+                path: credential.guest.clone(),
+                contents,
+            });
+        }
+        Ok(Self {
+            label: sandbox.label.clone(),
+            agent: AgentSpec {
+                command: agent.command.clone(),
+                cwd: folder.target.clone(),
+                env,
+            },
+            workdirs: sandbox
+                .folders
+                .iter()
+                .map(|folder| folder.target.clone())
+                .collect(),
+            credentials,
+        })
+    }
+}
+
+/// Something the guest told the supervisor, tagged with the connection it
+/// arrived on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuestEvent {
+    /// The handshake finished and the agent was told to start.
+    Ready {
+        connection: u64,
+    },
+    AgentStarted {
+        connection: u64,
+        pid: u32,
+    },
+    AgentExited {
+        connection: u64,
+        code: Option<i32>,
+    },
+    Log {
+        connection: u64,
+        stream: LogStream,
+        data: Vec<u8>,
+    },
+    /// A protocol or peer error worth logging but not a channel end.
+    Warning {
+        connection: u64,
+        message: String,
+    },
+    /// The channel closed; no more events arrive for this connection.
+    Closed {
+        connection: u64,
+    },
+}
+
+/// The supervisor's end of one live connection.
+pub struct GuestLink {
+    connection: u64,
+    outbox: Sender<Message>,
+    /// A duplicate of the connection used to tear it down on drop, so the
+    /// reader thread of a connection the supervisor abandoned does not
+    /// stay blocked forever.
+    closer: Option<UnixStream>,
+}
+
+impl Drop for GuestLink {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.closer {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl GuestLink {
+    /// The connection number, so late events can be recognized.
+    #[must_use]
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
+    /// Asks the guest to stop the agent, unmount `/work` and power off.
+    /// Returns false when the channel is already closed.
+    pub fn power_off(&self) -> bool {
+        self.outbox.send(Message::PowerOff).is_ok()
+    }
+}
+
+/// Serves one accepted connection on a background thread.
+#[must_use]
+pub fn serve(
+    connection: u64,
+    stream: UnixStream,
+    setup: Arc<GuestSetup>,
+    events: SyncSender<GuestEvent>,
+) -> GuestLink {
+    let (outbox, requests) = std::sync::mpsc::channel();
+    let closer = stream.try_clone().ok();
+    std::thread::spawn(move || run(connection, stream, &setup, &events, requests));
+    GuestLink {
+        connection,
+        outbox,
+        closer,
+    }
+}
+
+/// The connection's whole life: handshake, start the agent, then forward
+/// messages until either side closes.
+fn run(
+    connection: u64,
+    stream: UnixStream,
+    setup: &GuestSetup,
+    events: &SyncSender<GuestEvent>,
+    requests: Receiver<Message>,
+) {
+    // Accepted sockets inherit the listener's non-blocking mode on Windows
+    // and BSDs (not on Linux); the connection threads use blocking calls
+    // with deadlines.
+    if let Err(error) = stream.set_nonblocking(false) {
+        let _ = events.send(GuestEvent::Warning {
+            connection,
+            message: format!("cannot make the guest channel blocking: {error}"),
+        });
+        let _ = events.send(GuestEvent::Closed { connection });
+        return;
+    }
+    let writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(error) => {
+            let _ = events.send(GuestEvent::Warning {
+                connection,
+                message: format!("cannot duplicate the guest channel: {error}"),
+            });
+            let _ = events.send(GuestEvent::Closed { connection });
+            return;
+        }
+    };
+    // One buffered reader for the whole connection: a second `BufReader`
+    // after the handshake would lose whatever the first one read ahead.
+    let mut reader = BufReader::new(stream);
+    if let Err(error) = connect_and_handshake(&mut reader, &writer, setup) {
+        let _ = events.send(GuestEvent::Warning {
+            connection,
+            message: format!("{error:#}"),
+        });
+        let _ = events.send(GuestEvent::Closed { connection });
+        return;
+    }
+    // A failed `Ready` means the supervisor is shutting down and dropped
+    // its receiver. Keep going anyway: the connection must stay readable
+    // through the shutdown so a guest flushing its final output before
+    // unmounting /work never blocks on a full socket buffer.
+    let mut deliver = events.send(GuestEvent::Ready { connection }).is_ok();
+
+    // The writer thread is independent of event delivery: `PowerOff` must
+    // still reach the guest even when no events are consumed any more.
+    std::thread::spawn(move || forward_requests(writer, &requests));
+
+    loop {
+        let event = match read_frame::<Message>(&mut reader) {
+            Ok(Some(Message::Log { stream, data })) => GuestEvent::Log {
+                connection,
+                stream,
+                data,
+            },
+            Ok(Some(Message::AgentStarted { pid })) => GuestEvent::AgentStarted { connection, pid },
+            Ok(Some(Message::AgentExited { code })) => GuestEvent::AgentExited { connection, code },
+            Ok(Some(Message::Error { message })) => GuestEvent::Warning {
+                connection,
+                message,
+            },
+            // The guest acknowledging a credential is expected but carries
+            // nothing the supervisor acts on.
+            Ok(Some(Message::CredentialStored { .. })) => continue,
+            Ok(Some(other)) => GuestEvent::Warning {
+                connection,
+                message: format!("unexpected message from the guest: {other:?}"),
+            },
+            Ok(None) => break,
+            Err(error) => {
+                if deliver {
+                    let _ = events.send(GuestEvent::Warning {
+                        connection,
+                        message: format!("cannot read from the guest: {error:#}"),
+                    });
+                }
+                break;
+            }
+        };
+        if deliver && events.send(event).is_err() {
+            // Once the supervisor stops consuming events, keep reading and
+            // discarding frames until the guest closes the channel. A
+            // reader that stops here would leave the socket buffered full
+            // and block the guest's own shutdown.
+            deliver = false;
+        }
+    }
+    if deliver {
+        let _ = events.send(GuestEvent::Closed { connection });
+    }
+}
+
+/// Writes host requests (power-off today, freeze/thaw with snapshots)
+/// until the connection closes.
+fn forward_requests(mut writer: UnixStream, requests: &Receiver<Message>) {
+    for request in requests {
+        if write_frame(&mut writer, &request).is_err() {
+            return;
+        }
+    }
+}
+
+/// Sets the handshake deadlines, runs the handshake and clears the read
+/// deadline for the long-lived loop.
+fn connect_and_handshake(
+    reader: &mut BufReader<UnixStream>,
+    writer: &UnixStream,
+    setup: &GuestSetup,
+) -> Result<()> {
+    // The timeouts live on the socket, not on the duplicated handle, so
+    // setting one through the reader or the writer affects both. The read
+    // deadline covers the handshake only: afterwards the reader must wait
+    // indefinitely for frames. The write deadline stays for the
+    // connection's life, so a peer that stops reading cannot park the
+    // writer thread forever.
+    reader
+        .get_ref()
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("cannot set the guest channel read timeout")?;
+    writer
+        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("cannot set the guest channel write timeout")?;
+    handshake(reader, writer, setup)?;
+    reader
+        .get_ref()
+        .set_read_timeout(None)
+        .context("cannot clear the guest channel read timeout")
+}
+
+/// Runs `Hello`/`Welcome`, sends the credentials and starts the agent.
+///
+/// The reader is passed in rather than created here so the connection
+/// keeps one buffer for its whole life.
+fn handshake(
+    reader: &mut impl std::io::Read,
+    writer: &UnixStream,
+    setup: &GuestSetup,
+) -> Result<()> {
+    match read_frame::<Message>(reader)? {
+        Some(Message::Hello { version, sandbox }) => {
+            if version != PROTOCOL_VERSION {
+                reject(
+                    writer,
+                    format!(
+                        "protocol version mismatch: guest speaks {version}, supervisor speaks {PROTOCOL_VERSION}"
+                    ),
+                );
+                bail!("the guest speaks protocol {version}, the supervisor {PROTOCOL_VERSION}");
+            }
+            if sandbox != setup.label {
+                reject(
+                    writer,
+                    format!(
+                        "this channel belongs to sandbox '{}', not '{sandbox}'",
+                        setup.label
+                    ),
+                );
+                bail!(
+                    "the guest identifies as '{sandbox}' but this supervisor runs '{}'",
+                    setup.label
+                );
+            }
+        }
+        Some(other) => {
+            reject(writer, "expected Hello".to_owned());
+            bail!("expected Hello from the guest, got {other:?}");
+        }
+        None => bail!("the guest closed the channel before Hello"),
+    }
+
+    let credential_paths = setup
+        .credentials
+        .iter()
+        .map(|credential| credential.path.clone())
+        .collect();
+    send(
+        writer,
+        &Message::Welcome {
+            version: PROTOCOL_VERSION,
+            mode: GuestMode::Run,
+            agent: setup.agent.clone(),
+            workdirs: setup.workdirs.clone(),
+            credential_paths,
+        },
+    )?;
+    for credential in &setup.credentials {
+        send(
+            writer,
+            &Message::Credential {
+                path: credential.path.clone(),
+                contents: credential.contents.clone(),
+            },
+        )?;
+    }
+    send(writer, &Message::StartAgent)?;
+    Ok(())
+}
+
+fn send(stream: &UnixStream, message: &Message) -> Result<()> {
+    let mut writer = stream;
+    write_frame(&mut writer, message).context("cannot write to the guest channel")
+}
+
+fn reject(stream: &UnixStream, message: String) {
+    // Best effort: the peer may already be gone.
+    let _ = send(stream, &Message::Error { message });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    use crate::secrets::InMemorySecretStore;
+    use crate::test_support::fixture_with_sandbox;
+
+    fn setup() -> GuestSetup {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        GuestSetup::prepare(&sandbox, agent, &InMemorySecretStore::new()).unwrap()
+    }
+
+    /// The guest's half of a socket pair, with its own writer.
+    fn peer() -> (UnixStream, UnixStream) {
+        UnixStream::pair().unwrap()
+    }
+
+    #[test]
+    fn the_setup_carries_the_agent_the_targets_and_the_secrets() {
+        let setup = setup();
+        assert_eq!(setup.agent.command, vec!["agent".to_owned()]);
+        assert_eq!(setup.agent.cwd, "/work/src");
+        assert_eq!(setup.workdirs, vec!["/work/src".to_owned()]);
+        assert_eq!(setup.credentials, Vec::new());
+    }
+
+    #[test]
+    fn a_missing_secret_names_the_variable() {
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        sandbox.secrets.env.push(crate::state::EnvSecret {
+            key: "ANTHROPIC_API_KEY".to_owned(),
+            store_key: "sandbox/demo/env/ANTHROPIC_API_KEY".to_owned(),
+        });
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let error = GuestSetup::prepare(&sandbox, agent, &InMemorySecretStore::new()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("ANTHROPIC_API_KEY"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_agent_command_is_refused() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let mut agent = fixture.ctx.config.agent("test").unwrap().clone();
+        agent.command.clear();
+        let error = GuestSetup::prepare(&sandbox, &agent, &InMemorySecretStore::new()).unwrap_err();
+        assert!(error.to_string().contains("empty command"), "{error}");
+    }
+
+    #[test]
+    fn the_handshake_sends_the_boot_configuration_in_order() {
+        let (supervisor, guest) = peer();
+        let writer = supervisor.try_clone().unwrap();
+        let setup = setup();
+        let label = setup.label.clone();
+        let worker = std::thread::spawn(move || {
+            let mut reader = BufReader::new(supervisor);
+            handshake(&mut reader, &writer, &setup)
+        });
+
+        let mut writer = guest.try_clone().unwrap();
+        write_frame(
+            &mut writer,
+            &Message::Hello {
+                version: PROTOCOL_VERSION,
+                sandbox: label,
+            },
+        )
+        .unwrap();
+        let mut reader = BufReader::new(guest);
+        match read_frame::<Message>(&mut reader).unwrap().unwrap() {
+            Message::Welcome {
+                version,
+                mode,
+                agent,
+                workdirs,
+                ..
+            } => {
+                assert_eq!(version, PROTOCOL_VERSION);
+                assert_eq!(mode, GuestMode::Run);
+                assert_eq!(agent.cwd, "/work/src");
+                assert_eq!(workdirs, vec!["/work/src".to_owned()]);
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+        assert_eq!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::StartAgent)
+        );
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_guest_for_another_sandbox_is_rejected() {
+        let (supervisor, guest) = peer();
+        let writer = supervisor.try_clone().unwrap();
+        let setup = setup();
+        let worker = std::thread::spawn(move || {
+            let mut reader = BufReader::new(supervisor);
+            handshake(&mut reader, &writer, &setup)
+        });
+
+        let mut writer = guest.try_clone().unwrap();
+        write_frame(
+            &mut writer,
+            &Message::Hello {
+                version: PROTOCOL_VERSION,
+                sandbox: "someone-else".to_owned(),
+            },
+        )
+        .unwrap();
+        let mut reader = BufReader::new(guest);
+        assert!(matches!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::Error { .. })
+        ));
+        assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_dropped_event_consumer_keeps_draining_the_channel() {
+        let (supervisor, guest) = peer();
+        let setup = Arc::new(setup());
+        let label = setup.label.clone();
+        let (events, received) = std::sync::mpsc::sync_channel(1);
+        let link = serve(1, supervisor, setup, events);
+
+        let mut writer = guest.try_clone().unwrap();
+        let mut reader = BufReader::new(guest);
+        write_frame(
+            &mut writer,
+            &Message::Hello {
+                version: PROTOCOL_VERSION,
+                sandbox: label,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::Welcome { .. })
+        ));
+        assert_eq!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::StartAgent)
+        );
+
+        // Simulate the supervisor's shutdown: it stops consuming events
+        // while the guest is still flushing output before unmounting.
+        drop(received);
+        let chunk = vec![b'x'; 16 * 1024];
+        for _ in 0..512 {
+            // 8 MiB: more than the socket buffer, so a reader that stopped
+            // draining would make these writes time out.
+            write_frame(
+                &mut writer,
+                &Message::Log {
+                    stream: LogStream::Stdout,
+                    data: chunk.clone(),
+                },
+            )
+            .unwrap();
+        }
+
+        // The writer thread still delivers the power-off request.
+        assert!(link.power_off());
+        assert_eq!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::PowerOff)
+        );
+    }
+
+    #[test]
+    fn a_connection_forwards_logs_and_reports_a_close() {
+        let (supervisor, guest) = peer();
+        let setup = Arc::new(setup());
+        let label = setup.label.clone();
+        let (events, received) = std::sync::mpsc::sync_channel(64);
+        let link = serve(1, supervisor, setup, events);
+        assert_eq!(link.connection(), 1);
+
+        let mut writer = guest.try_clone().unwrap();
+        write_frame(
+            &mut writer,
+            &Message::Hello {
+                version: PROTOCOL_VERSION,
+                sandbox: label,
+            },
+        )
+        .unwrap();
+        let mut reader = BufReader::new(guest);
+        assert!(matches!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::Welcome { .. })
+        ));
+        assert_eq!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::StartAgent)
+        );
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            GuestEvent::Ready { connection: 1 }
+        );
+
+        write_frame(
+            &mut writer,
+            &Message::Log {
+                stream: LogStream::Stdout,
+                data: b"hello".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            GuestEvent::Log {
+                connection: 1,
+                stream: LogStream::Stdout,
+                data: b"hello".to_vec(),
+            }
+        );
+
+        link.power_off();
+        assert_eq!(
+            read_frame::<Message>(&mut reader).unwrap(),
+            Some(Message::PowerOff)
+        );
+
+        // Closing the guest's end makes the supervisor's reader see EOF;
+        // dropping only the writer clone would leave the socket open.
+        let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
+        // A shutdown can surface as EOF or as an error (which adds a
+        // warning first); either way the connection ends with `Closed`.
+        loop {
+            match received.recv_timeout(Duration::from_secs(5)).unwrap() {
+                GuestEvent::Closed { connection: 1 } => break,
+                GuestEvent::Warning { .. } => {}
+                other => panic!("unexpected event before Closed: {other:?}"),
+            }
+        }
+    }
+}

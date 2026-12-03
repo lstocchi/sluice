@@ -21,9 +21,11 @@ pub fn status(socket: &Path) -> Result<Response> {
     call(socket, &Request::Status, Duration::from_millis(300))
 }
 
-/// Sends a stop request.
+/// Sends a stop request. The supervisor replies after its orderly
+/// power-off path, which waits for the guest to unmount `/work`, so this
+/// timeout covers the power-off grace plus the kill escalation.
 pub fn stop(socket: &Path) -> Result<Response> {
-    call(socket, &Request::Stop, Duration::from_secs(5))
+    call(socket, &Request::Stop, Duration::from_secs(20))
 }
 
 /// Unwraps a response, turning `Error` into the propagated message.
