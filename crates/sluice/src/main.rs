@@ -9,6 +9,7 @@ mod context;
 mod disk;
 mod egress;
 mod ext4kit;
+mod gvproxy_api;
 mod label;
 mod paths;
 mod repo;
