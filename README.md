@@ -28,7 +28,8 @@ libkrun, the supervisor runs the guest channel that starts the agent and
 streams its output, and `snapshot` freezes the guest, publishes the work
 to `refs/ext4kit/<label>/head` and scans it for injected secrets. `rm`
 snapshots a stopped sandbox one last time (booting it once to replay a
-crashed journal when needed) before deleting it.
+crashed journal when needed) before deleting it. The running sandbox's
+egress allowlist can be inspected and changed with `sluice egress`.
 
 | Area | State |
 |---|---|
@@ -37,7 +38,7 @@ crashed journal when needed) before deleting it.
 | `new`, `list`, `inspect` | implemented |
 | `rm` | implemented: final snapshot, recovery boot, surviving-refs report |
 | `images list`, `images pull`, `preflight` | implemented |
-| egress allowlist policy + gvproxy config | implemented (startup enforcement via gvproxy; runtime add/remove is pending) |
+| egress allowlist policy + gvproxy config | implemented; runtime `egress add|rm|ls` via the #687 REST API |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
 | `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM |
 | supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
@@ -137,6 +138,8 @@ sluice start demo                          # boots the VM and starts the agent
 sluice list
 sluice inspect demo
 sluice logs demo --follow
+sluice egress ls demo                      # runtime and config allowlists
+sluice egress add demo registry.npmjs.org  # allow until the sandbox stops
 sluice snapshot demo                       # freeze → ext4kit → thaw
 sluice diff demo                           # git diff base..head
 sluice stop demo
