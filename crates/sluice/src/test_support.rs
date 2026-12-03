@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use crate::commands::new::{self, NewOptions};
 use crate::config::Config;
 use crate::context::Context;
-use crate::ext4kit::{FakeImagePuller, FakeWorkDiskBuilder};
+use crate::ext4kit::{FakeImagePuller, FakeSnapshotter, FakeWorkDiskBuilder};
 use crate::paths::SluiceHome;
 use crate::repo::tests::init_repo;
 use crate::secrets::InMemorySecretStore;
@@ -65,6 +65,7 @@ pub fn fixture() -> Fixture {
         images: Box::new(images.clone()),
         secrets: Box::new(secrets.clone()),
         supervisor: Box::new(FakeProbe::stopped()),
+        snapshotter: Box::new(FakeSnapshotter::new()),
     };
     Fixture {
         temp,

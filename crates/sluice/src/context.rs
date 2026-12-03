@@ -5,7 +5,9 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 use crate::config::Config;
-use crate::ext4kit::{Ext4kitCli, Ext4kitImagePuller, ImagePuller, WorkDiskBuilder};
+use crate::ext4kit::{
+    Ext4kitCli, Ext4kitImagePuller, Ext4kitSnapshotter, ImagePuller, Snapshotter, WorkDiskBuilder,
+};
 use crate::paths::SluiceHome;
 use crate::secrets::{SecretStore, open_store};
 use crate::state::SandboxStore;
@@ -21,6 +23,10 @@ pub struct Context {
     pub images: Box<dyn ImagePuller>,
     pub secrets: Box<dyn SecretStore>,
     pub supervisor: Box<dyn SupervisorProbe>,
+    /// The ext4kit snapshot boundary. The supervisor owns the running
+    /// guest's snapshots; `rm` uses this for the final snapshot of a
+    /// stopped image, where there is nothing to freeze.
+    pub snapshotter: Box<dyn Snapshotter>,
 }
 
 impl Context {
@@ -41,6 +47,7 @@ impl Context {
             images,
             secrets,
             supervisor,
+            snapshotter: Box::new(Ext4kitSnapshotter::new()),
         })
     }
 }

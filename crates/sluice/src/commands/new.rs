@@ -498,7 +498,7 @@ fn estimate_work_size_mib(folders: &[PlannedFolder]) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::context::Context;
-    use crate::ext4kit::{FakeImagePuller, FakeWorkDiskBuilder};
+    use crate::ext4kit::{FakeImagePuller, FakeSnapshotter, FakeWorkDiskBuilder};
     use crate::paths::SluiceHome;
     use crate::repo::tests::init_repo;
     use crate::secrets::{InMemorySecretStore, SecretStore};
@@ -675,6 +675,7 @@ mod tests {
             images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(secrets.clone()),
             supervisor: Box::new(FakeProbe::stopped()),
+            snapshotter: Box::new(FakeSnapshotter::new()),
         };
         // A secret left behind by an earlier, interrupted run must be
         // removed too, so this assertion is not vacuous.
@@ -702,6 +703,7 @@ mod tests {
                 puts: std::sync::atomic::AtomicUsize::new(0),
             }),
             supervisor: Box::new(FakeProbe::stopped()),
+            snapshotter: Box::new(FakeSnapshotter::new()),
         };
         let mut options = options(&fixture.repo, "demo");
         options.env = vec!["FIRST=one".to_owned(), "SECOND=two".to_owned()];

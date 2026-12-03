@@ -1,12 +1,22 @@
 //! `sluice rm`: stop the sandbox, take a final snapshot, delete the state
 //! directory, and report the refs that survive.
 //!
-//! The final snapshot needs ext4kit's snapshot API, which is still being
-//! built. Until it lands, `rm` refuses to
-//! discard tracked work unless the user passes `--discard-unsnapshotted`,
-//! mirroring ext4kit's own flag. The surviving refs are printed either way.
+//! The final snapshot runs in the CLI, not in the supervisor: the VM is
+//! already stopped, so there is no guest to freeze and `before_publish`
+//! always allows publication. It is the one snapshot that does not follow
+//! the freeze loop in `supervisor/snapshot.rs`; like every other snapshot,
+//! it scans what it published for the values sluice injected.
+//!
+//! A report in which a repository refused publication or lost its
+//! compare-and-swap is a failed final snapshot: `rm` refuses to delete
+//! unless `--discard-unsnapshotted` is passed, but whatever did publish is
+//! still rendered and scanned.
+//!
+//! If the image still holds unreplayed journal transactions (a crash, a
+//! killed VMM), the snapshot refuses it. `sluice rm` surfaces that and
+//! keeps the sandbox unless `--discard-unsnapshotted` is passed.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use sluice_proto::VmState;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -14,13 +24,24 @@ use std::fs;
 use std::path::Path;
 
 use crate::context::Context;
+use crate::ext4kit::{
+    DEFAULT_MAX_BLOB_BYTES, RepoSnapshotOutcome, SnapshotFailure, SnapshotReport, SnapshotSpec,
+};
 use crate::repo;
+use crate::secret_scan;
 use crate::secrets::sandbox_prefix;
+use crate::state::Sandbox;
+use crate::supervisor::guest::stored_secret_values;
+use crate::supervisor::snapshot::{
+    render_footer, render_notes, render_repos, report_failure, scan_published,
+};
 
 /// What `rm` removed and which refs still need manual cleanup.
 #[derive(Debug)]
 pub struct RemoveReport {
     name: String,
+    /// The final snapshot's output (or the warning when it was discarded).
+    final_snapshot: Vec<String>,
     /// One entry per repository, so a repository mapped by two folders is
     /// reported once.
     refs_by_repo: Vec<(String, Vec<(String, String)>)>,
@@ -28,6 +49,9 @@ pub struct RemoveReport {
 
 impl fmt::Display for RemoveReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for line in &self.final_snapshot {
+            writeln!(f, "{line}")?;
+        }
         let mut lines = vec![format!("removed sandbox '{}'", self.name)];
         if self.refs_by_repo.is_empty() {
             lines.push("no ext4kit refs remain.".to_owned());
@@ -76,15 +100,14 @@ pub fn run(ctx: &Context, name: &str, discard_unsnapshotted: bool) -> Result<Rem
         ),
     }
 
-    let sidecar = ctx.home.work_sidecar(name);
     // `symlink_metadata` also reports a broken symlink or an unreadable
     // entry that `exists()` would call absent.
-    if fs::symlink_metadata(&sidecar).is_ok() && !discard_unsnapshotted {
-        bail!(
-            "sandbox '{name}' has tracked work and the final snapshot is not available yet; \
-             pass --discard-unsnapshotted to delete it (the surviving refs are printed either way)"
-        );
-    }
+    let tracked = fs::symlink_metadata(ctx.home.work_sidecar(name)).is_ok();
+    let final_snapshot = if tracked {
+        take_final_snapshot(ctx, &sandbox, discard_unsnapshotted)?
+    } else {
+        Vec::new()
+    };
 
     // Read the refs before deleting the state directory. Several folders
     // may map subdirectories of one repository, so each is read once.
@@ -104,17 +127,164 @@ pub fn run(ctx: &Context, name: &str, discard_unsnapshotted: bool) -> Result<Rem
     // `sandbox.toml` is the sandbox's existence marker, so it is deleted
     // last: any failure before this point leaves a sandbox `rm` can retry.
     // The secrets go first because, once the state directory is gone,
-    // nothing can name them again.
-    ctx.secrets.remove_prefix(&sandbox_prefix(name))?;
+    // nothing can name them again. A cleanup failure still carries the
+    // final snapshot's output, so a commit it published (and any secret it
+    // found) is not hidden by the error.
+    ctx.secrets
+        .remove_prefix(&sandbox_prefix(name))
+        .map_err(|error| {
+            cleanup_error(
+                "cannot remove the sandbox's secrets",
+                &error,
+                &final_snapshot,
+            )
+        })?;
     // The sidecar lives inside the sandbox directory, so `delete` removes
     // it. Deleting it separately would destroy the tracking metadata while
     // a failed `delete` left `sandbox.toml` in place.
-    ctx.store.delete(name)?;
+    ctx.store.delete(name).map_err(|error| {
+        cleanup_error(
+            "cannot delete the sandbox directory",
+            &error,
+            &final_snapshot,
+        )
+    })?;
 
     Ok(RemoveReport {
         name: name.to_owned(),
+        final_snapshot,
         refs_by_repo,
     })
+}
+
+/// One final-snapshot attempt: what the repositories did, what the scan
+/// found, and whether any repository refused or lost its compare-and-swap.
+struct FinalSnapshot {
+    report: SnapshotReport,
+    scan: secret_scan::Report,
+    /// Values that could not be collected for the scan, by label.
+    warnings: Vec<String>,
+    failure: Option<SnapshotFailure>,
+}
+
+/// Publishes the stopped image's work one last time, or explains why it
+/// could not, and renders the result.
+fn take_final_snapshot(
+    ctx: &Context,
+    sandbox: &Sandbox,
+    discard_unsnapshotted: bool,
+) -> Result<Vec<String>> {
+    match final_snapshot(ctx, sandbox) {
+        Ok(mut run) => match run.failure.take() {
+            None => Ok(render_final_snapshot(sandbox, &run, true)),
+            Some(failure) => finish_failed(sandbox, discard_unsnapshotted, &failure, Some(&run)),
+        },
+        Err(failure) => finish_failed(sandbox, discard_unsnapshotted, &failure, None),
+    }
+}
+
+/// Refuses removal unless `--discard-unsnapshotted` is set. A partial
+/// report is still rendered: the repositories that did publish must be
+/// reviewed, and any secret they carry must be reported.
+fn finish_failed(
+    sandbox: &Sandbox,
+    discard_unsnapshotted: bool,
+    failure: &SnapshotFailure,
+    run: Option<&FinalSnapshot>,
+) -> Result<Vec<String>> {
+    if !discard_unsnapshotted {
+        let mut message = format!(
+            "the final snapshot of '{}' failed: {}\n\
+             the sandbox was not removed; pass --discard-unsnapshotted to delete the tracked work anyway",
+            sandbox.label, failure.message
+        );
+        if let Some(run) = run {
+            message.push('\n');
+            message.push_str(&render_final_snapshot(sandbox, run, false).join("\n"));
+        }
+        bail!("{message}");
+    }
+    let mut lines = vec![format!(
+        "warning: the final snapshot of '{}' failed: {}; deleting anyway (--discard-unsnapshotted)",
+        sandbox.label, failure.message
+    )];
+    if let Some(run) = run {
+        lines.extend(render_final_snapshot(sandbox, run, false));
+    }
+    Ok(lines)
+}
+
+/// Renders a final snapshot, successful or partial. `completed` is false
+/// when at least one repository refused publication.
+fn render_final_snapshot(sandbox: &Sandbox, run: &FinalSnapshot, completed: bool) -> Vec<String> {
+    let mut lines = vec![if completed {
+        format!("final snapshot of '{}' completed", sandbox.label)
+    } else {
+        format!(
+            "warning: the final snapshot of '{}' did not publish every repository",
+            sandbox.label
+        )
+    }];
+    render_repos(&mut lines, &run.report);
+    render_notes(&mut lines, &run.report);
+    render_footer(&mut lines, &sandbox.label, &run.report);
+    lines.extend(run.scan.render());
+    for warning in &run.warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    lines
+}
+
+/// Runs ext4kit once against the stopped image. There is no guest, so the
+/// freeze guard always allows publication; the journal and UUID gates
+/// still apply.
+///
+/// The scan values are read only once something actually published: a
+/// failed or empty run must not touch the keyring or a credential file,
+/// and a missing value is not reported as unscanned when there was no
+/// blob to scan.
+fn final_snapshot(ctx: &Context, sandbox: &Sandbox) -> Result<FinalSnapshot, SnapshotFailure> {
+    let report = ctx.snapshotter.snapshot(SnapshotSpec {
+        image: ctx.home.work_image(&sandbox.name),
+        allow_unstable: false,
+        ignore_uuid: false,
+        max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+        max_total_bytes: None,
+        crash_recovery_ok: false,
+        before_publish: Box::new(|| true),
+    })?;
+    let published = report
+        .repos
+        .iter()
+        .any(|repo| matches!(repo.outcome, RepoSnapshotOutcome::Published(_)));
+    let (scan, warnings) = if published {
+        let (secrets, warnings) = stored_secret_values(sandbox, ctx.secrets.as_ref());
+        (scan_published(Some(&report), &secrets), warnings)
+    } else {
+        (secret_scan::Report::default(), Vec::new())
+    };
+    let failure = report_failure(&report);
+    Ok(FinalSnapshot {
+        report,
+        scan,
+        warnings,
+        failure,
+    })
+}
+
+/// Adds the final snapshot's already-produced output to a cleanup error.
+/// Without it, a published commit and its secret-scan warnings would be
+/// lost just because deleting the sandbox failed afterwards.
+fn cleanup_error(action: &str, error: &anyhow::Error, final_snapshot: &[String]) -> anyhow::Error {
+    let mut message = format!("{action}: {error:#}");
+    if !final_snapshot.is_empty() {
+        message.push_str("\nthe final snapshot already reported:");
+        for line in final_snapshot {
+            message.push('\n');
+            message.push_str(line);
+        }
+    }
+    anyhow!(message)
 }
 
 /// Quotes `value` for a POSIX shell only when it contains characters the
@@ -135,15 +305,18 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::tests::{head_sha, set_ref};
+    use crate::repo::tests::{commit_file, head_sha, set_ref};
     use crate::test_support::{fixture, fixture_with_sandbox, options_for};
     use crate::{
         commands::new,
         config::Config,
         context::Context,
-        ext4kit::{FakeImagePuller, FakeWorkDiskBuilder},
+        ext4kit::{
+            FakeImagePuller, FakeSnapshotter, FakeWorkDiskBuilder, RepoSnapshot,
+            RepoSnapshotOutcome, SnapshotFailureKind, fake_snapshot_report,
+        },
         paths::SluiceHome,
-        secrets::InMemorySecretStore,
+        secrets::{InMemorySecretStore, SecretStore as _},
         state::SandboxStore,
         supervisor::FakeProbe,
     };
@@ -160,19 +333,176 @@ mod tests {
     }
 
     #[test]
-    fn tracked_work_is_kept_without_the_discard_flag() {
+    fn a_final_snapshot_publishes_before_removal() {
         let fixture = fixture_with_sandbox("demo");
         fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+
+        let text = run(&fixture.ctx, "demo", false).unwrap().to_string();
+        assert!(text.contains("final snapshot of 'demo-"), "{text}");
+        assert!(text.contains("published abc1234"), "{text}");
+        assert!(text.contains("cherry-pick abc1234"), "{text}");
+        assert!(text.contains("removed sandbox 'demo'"), "{text}");
+        assert!(!fixture.home.sandbox_exists("demo"));
+    }
+
+    fn partial_report() -> SnapshotReport {
+        let mut report = fake_snapshot_report();
+        report.repos.push(RepoSnapshot {
+            root: "/partial".to_owned(),
+            outcome: RepoSnapshotOutcome::Failed("the blob budget was exceeded".to_owned()),
+            notes: Vec::new(),
+        });
+        report
+    }
+
+    #[test]
+    fn a_partial_snapshot_keeps_the_sandbox_without_discard() {
+        let mut fixture = fixture_with_sandbox("demo");
+        fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+        fixture.ctx.snapshotter =
+            Box::new(FakeSnapshotter::with_outcomes(vec![Ok(partial_report())]));
+
         let error = run(&fixture.ctx, "demo", false).unwrap_err().to_string();
+        assert!(error.contains("the final snapshot of 'demo-"), "{error}");
+        // The repository that did publish is still reported, and so is the
+        // one that refused.
+        assert!(error.contains("published abc1234"), "{error}");
+        assert!(
+            error.contains("/partial: the blob budget was exceeded"),
+            "{error}"
+        );
+        assert!(error.contains("--discard-unsnapshotted"), "{error}");
+        assert!(fixture.home.sandbox_exists("demo"));
+
+        let text = run(&fixture.ctx, "demo", true).unwrap().to_string();
+        assert!(text.contains("deleting anyway"), "{text}");
+        assert!(text.contains("published abc1234"), "{text}");
+        assert!(
+            text.contains("/partial: the blob budget was exceeded"),
+            "{text}"
+        );
+        assert!(!fixture.home.sandbox_exists("demo"));
+    }
+
+    #[test]
+    fn a_concurrent_repository_keeps_the_sandbox_without_discard() {
+        let mut fixture = fixture_with_sandbox("demo");
+        fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+        let mut report = fake_snapshot_report();
+        report.repos[0].outcome = RepoSnapshotOutcome::Concurrent;
+        fixture.ctx.snapshotter = Box::new(FakeSnapshotter::with_outcomes(vec![Ok(report)]));
+
+        let error = run(&fixture.ctx, "demo", false).unwrap_err().to_string();
+        assert!(error.contains("head moved"), "{error}");
+        assert!(error.contains("concurrent"), "{error}");
+        assert!(fixture.home.sandbox_exists("demo"));
+    }
+
+    #[test]
+    fn a_secret_in_the_final_snapshot_is_reported() {
+        const VALUE: &str = "sk-ant-final-test-secret";
+        let mut fixture = fixture();
+        let mut options = options_for(&fixture.repo, "demo");
+        options.env = vec![format!("SLUICE_TEST_KEY={VALUE}")];
+        new::run(&fixture.ctx, &options).unwrap();
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+
+        // The fake snapshotter publishes the repository at a real commit
+        // that carries the injected value; the scan reads it through git.
+        let base = head_sha(&fixture.repo);
+        let head = commit_file(&fixture.repo, "notes.txt", format!("{VALUE}\n").as_bytes());
+        set_ref(
+            &fixture.repo,
+            &format!("refs/ext4kit/{}/base", sandbox.label),
+            &base,
+        );
+        set_ref(
+            &fixture.repo,
+            &format!("refs/ext4kit/{}/head", sandbox.label),
+            &head,
+        );
+        let mut report = fake_snapshot_report();
+        report.label = sandbox.label.clone();
+        report.repos[0].root = fixture.repo.display().to_string();
+        report.repos[0].outcome = RepoSnapshotOutcome::Published(head);
+        fixture.ctx.snapshotter = Box::new(FakeSnapshotter::with_outcomes(vec![Ok(report)]));
+
+        let text = run(&fixture.ctx, "demo", false).unwrap().to_string();
+        assert!(
+            text.contains("a secret was copied into the work disk"),
+            "{text}"
+        );
+        assert!(text.contains("SLUICE_TEST_KEY"), "{text}");
+        assert!(text.contains("notes.txt"), "{text}");
+        assert!(!fixture.home.sandbox_exists("demo"));
+    }
+
+    #[test]
+    fn a_missing_secret_warns_without_blocking_removal() {
+        const VALUE: &str = "sk-ant-final-test-secret";
+        let mut fixture = fixture();
+        let mut options = options_for(&fixture.repo, "demo");
+        options.env = vec![format!("SLUICE_TEST_KEY={VALUE}")];
+        new::run(&fixture.ctx, &options).unwrap();
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+        // The value is gone from the store, as after a rotated or cleared
+        // keyring entry.
+        fixture
+            .secrets
+            .remove(&sandbox.secrets.env[0].store_key)
+            .unwrap();
+
+        let base = head_sha(&fixture.repo);
+        let head = commit_file(&fixture.repo, "notes.txt", b"harmless\n");
+        set_ref(
+            &fixture.repo,
+            &format!("refs/ext4kit/{}/base", sandbox.label),
+            &base,
+        );
+        set_ref(
+            &fixture.repo,
+            &format!("refs/ext4kit/{}/head", sandbox.label),
+            &head,
+        );
+        let mut report = fake_snapshot_report();
+        report.label = sandbox.label.clone();
+        report.repos[0].root = fixture.repo.display().to_string();
+        report.repos[0].outcome = RepoSnapshotOutcome::Published(head);
+        fixture.ctx.snapshotter = Box::new(FakeSnapshotter::with_outcomes(vec![Ok(report)]));
+
+        let text = run(&fixture.ctx, "demo", false).unwrap().to_string();
+        assert!(
+            text.contains("SLUICE_TEST_KEY is missing from the secret store"),
+            "{text}"
+        );
+        assert!(text.contains("removed sandbox 'demo'"), "{text}");
+        assert!(!fixture.home.sandbox_exists("demo"));
+    }
+
+    #[test]
+    fn tracked_work_is_kept_when_the_final_snapshot_fails() {
+        let mut fixture = fixture_with_sandbox("demo");
+        fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+        fixture.ctx.snapshotter = Box::new(FakeSnapshotter::failing(SnapshotFailureKind::Unstable));
+        let error = run(&fixture.ctx, "demo", false).unwrap_err().to_string();
+        assert!(error.contains("the final snapshot of 'demo-"), "{error}");
+        assert!(error.contains("canned failure"), "{error}");
         assert!(error.contains("--discard-unsnapshotted"), "{error}");
         assert!(fixture.home.sandbox_exists("demo"));
     }
 
     #[test]
     fn discarding_prints_every_surviving_ref_and_command() {
-        let fixture = fixture_with_sandbox("demo");
+        let mut fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
         fs::write(fixture.home.work_sidecar("demo"), b"sidecar").unwrap();
+        // The image still holds unreplayed transactions: the final
+        // snapshot cannot publish, and the flag says to delete anyway.
+        fixture.ctx.snapshotter = Box::new(FakeSnapshotter::failing(
+            SnapshotFailureKind::JournalNotEmpty,
+        ));
         set_ref(
             &fixture.repo,
             &format!("refs/ext4kit/{}/base", sandbox.label),
@@ -294,6 +624,7 @@ mod tests {
             images: Box::new(FakeImagePuller::new()),
             secrets: Box::new(secrets.clone()),
             supervisor: Box::new(FakeProbe::stopped()),
+            snapshotter: Box::new(FakeSnapshotter::new()),
         };
         let mut options = options_for(&repo, "demo");
         options.env = vec!["SLUICE_TEST_KEY=secret".to_owned()];
@@ -346,13 +677,26 @@ mod tests {
                 inner: inner.clone(),
             }),
             supervisor: Box::new(FakeProbe::stopped()),
+            snapshotter: Box::new(FakeSnapshotter::new()),
         };
         let mut options = options_for(&repo, "demo");
         options.env = vec!["SLUICE_TEST_KEY=secret".to_owned()];
         new::run(&ctx, &options).unwrap();
+        fs::write(home.work_sidecar("demo"), b"sidecar").unwrap();
 
         let error = run(&ctx, "demo", false).unwrap_err().to_string();
         assert!(error.contains("secret backend unavailable"), "{error}");
+        assert!(
+            error.contains("cannot remove the sandbox's secrets"),
+            "{error}"
+        );
+        // The published final snapshot and its output survive the cleanup
+        // failure, so the user still sees the commit that needs review.
+        assert!(
+            error.contains("the final snapshot already reported:"),
+            "{error}"
+        );
+        assert!(error.contains("published abc1234"), "{error}");
         assert!(home.sandbox_exists("demo"));
         assert!(!inner.is_empty());
     }
