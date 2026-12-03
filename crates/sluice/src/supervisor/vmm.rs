@@ -19,6 +19,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use sluice_proto::GUEST_VSOCK_PORT;
 
@@ -101,6 +102,98 @@ impl<T: VmmRunner + ?Sized> VmmRunner for Arc<T> {
         events: Sender<Option<i32>>,
     ) -> Result<VmmProcess> {
         (**self).start(home, sandbox, events)
+    }
+}
+
+/// Boots the guest once in recovery mode so the kernel replays the work
+/// disk's journal. `rm` uses it for an image a crash left unclean; the
+/// VMM child needs no supervisor, guest channel or gvproxy for this boot.
+pub trait RecoveryBoot: Send + Sync {
+    fn boot(&self, home: &SluiceHome, sandbox: &Sandbox) -> Result<()>;
+}
+
+impl<T: RecoveryBoot + ?Sized> RecoveryBoot for Arc<T> {
+    fn boot(&self, home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
+        (**self).boot(home, sandbox)
+    }
+}
+
+/// How long a recovery boot may take before its VMM child is killed. A
+/// guest that hangs in the boot would otherwise hang `rm` forever.
+const RECOVERY_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the recovery boot's exit is polled.
+const RECOVERY_BOOT_POLL: Duration = Duration::from_millis(50);
+
+/// Spawns `sluice __vmm <name> --recover` and waits for the guest to power
+/// off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalRecoveryBoot;
+
+impl RecoveryBoot for ExternalRecoveryBoot {
+    fn boot(&self, home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
+        let exe = std::env::current_exe().context("cannot find the sluice executable")?;
+        let log_path = home.recovery_log(&sandbox.name);
+        if let Some(dir) = log_path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("cannot open {}", log_path.display()))?;
+        let mut command = Command::new(&exe);
+        // As with the supervisor child, an explicit `--home` is not in the
+        // environment and must be forwarded.
+        if let Some(root) = home.root_override() {
+            command.arg("--home").arg(root);
+        }
+        let mut child = command
+            .arg("__vmm")
+            .arg(&sandbox.name)
+            .arg("--recover")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().context("cannot clone the recovery log")?)
+            .stderr(log)
+            .spawn()
+            .with_context(|| format!("cannot start the recovery boot of '{}'", sandbox.name))?;
+        // Polled on this thread rather than awaited on a helper thread:
+        // the child is not reaped until `wait` runs, so its pid cannot be
+        // reused under the kill below, and `boot` never returns while the
+        // child might still hold the disks.
+        let deadline = std::time::Instant::now() + RECOVERY_BOOT_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .with_context(|| format!("cannot poll the recovery boot of '{}'", sandbox.name))?
+            {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "the recovery boot of '{}' did not finish within {} s; see {}",
+                    sandbox.name,
+                    RECOVERY_BOOT_TIMEOUT.as_secs(),
+                    log_path.display()
+                );
+            }
+            std::thread::sleep(RECOVERY_BOOT_POLL);
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            bail!(
+                "the recovery boot of '{}' ended with {}; see {}",
+                sandbox.name,
+                status
+                    .code()
+                    .map_or_else(|| "a signal".to_owned(), |code| format!("exit code {code}")),
+                log_path.display()
+            )
+        }
     }
 }
 
@@ -204,6 +297,9 @@ pub struct VmPlan {
     /// Where the supervisor listens for the guest channel. `None` in a
     /// recovery boot, which attaches no vsock device.
     pub guest_socket: Option<PathBuf>,
+    /// The guest console's log. A recovery boot writes it to
+    /// `recovery.log`, so kernel and sluice-guest errors made during the
+    /// journal replay sit beside the VMM's own output.
     pub console_log: PathBuf,
     pub vcpus: u8,
     pub memory_mib: u32,
@@ -260,7 +356,10 @@ impl VmPlan {
             work_disk,
             net_socket,
             guest_socket,
-            console_log: home.console_log(&sandbox.name),
+            console_log: match mode {
+                BootMode::Run => home.console_log(&sandbox.name),
+                BootMode::Recover => home.recovery_log(&sandbox.name),
+            },
             vcpus: sandbox.resources.cpu,
             memory_mib: sandbox.resources.mem_mib,
             mode,
@@ -269,10 +368,42 @@ impl VmPlan {
     }
 }
 
+/// Holds an exclusive lock for the VM's lifetime. A recovery boot runs
+/// without a supervisor, so this is what keeps it and a concurrent
+/// `sluice start` from attaching the same disks read-write at once. The
+/// OS releases the lock when the process exits, including after Ctrl-C or
+/// a kill, so no stale lock needs cleaning up.
+fn exclusive_vmm_lock(home: &SluiceHome, sandbox: &Sandbox) -> Result<std::fs::File> {
+    let path = home.vmm_lock(&sandbox.name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        // An existing lock file is reused, never truncated.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "another VMM already has sandbox '{}' open; stop it before booting the disks again",
+            sandbox.name
+        ),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
 /// The hidden `__vmm` child: configures libkrun, boots the guest and never
 /// returns. libkrun exits the process when the guest powers off (0) or
 /// resets (`RESET_EXIT_CODE`), which is the supervisor's whole interface.
 pub fn run(home: &SluiceHome, sandbox: &Sandbox, mode: BootMode) -> Result<()> {
+    // Held until this process exits, which is how libkrun ends it.
+    let _lock = exclusive_vmm_lock(home, sandbox)?;
     // libkrun logs through the `log` crate; warnings go to stderr, which
     // the supervisor captures in vmm.log (RUST_LOG does not override it).
     let _ = krun::init_log(
@@ -425,6 +556,47 @@ fn console_device<'a>(
         .map_err(|error| anyhow::anyhow!("cannot build the console: {error}"))
 }
 
+/// A recovery booter for tests: records calls and can fail on demand.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeRecoveryBoot {
+    calls: std::sync::atomic::AtomicUsize,
+    fail_with: Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl FakeRecoveryBoot {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn failing(message: &str) -> Self {
+        Self {
+            fail_with: Mutex::new(Some(message.to_owned())),
+            ..Self::default()
+        }
+    }
+
+    /// How many times `boot` was called.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl RecoveryBoot for FakeRecoveryBoot {
+    fn boot(&self, _home: &SluiceHome, _sandbox: &Sandbox) -> Result<()> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(message) = self.fail_with.lock().unwrap().as_deref() {
+            bail!("{message}");
+        }
+        Ok(())
+    }
+}
+
 /// A VMM runner for runtime tests: records starts and lets the test raise
 /// exit codes.
 #[cfg(test)]
@@ -502,6 +674,22 @@ mod tests {
     }
 
     #[test]
+    fn a_second_vmm_cannot_lock_the_same_sandbox() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let first = exclusive_vmm_lock(&fixture.home, &sandbox).unwrap();
+        let error = exclusive_vmm_lock(&fixture.home, &sandbox)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("another VMM"), "{error}");
+
+        // The lock is released with the process's handle, so the next boot
+        // finds it free without any cleanup step.
+        drop(first);
+        exclusive_vmm_lock(&fixture.home, &sandbox).unwrap();
+    }
+
+    #[test]
     fn the_plan_names_both_disks_the_network_and_the_guest_channel() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
@@ -549,6 +737,8 @@ mod tests {
 
         let plan = VmPlan::build(&fixture.home, &sandbox, BootMode::Recover).unwrap();
         assert_eq!(plan.mode, BootMode::Recover);
+        // The guest console goes to the same file as the VMM's own output.
+        assert_eq!(plan.console_log, fixture.home.recovery_log("demo"));
         // Neither device is attached, so neither endpoint is planned.
         assert_eq!(plan.net_socket, None);
         assert_eq!(plan.guest_socket, None);

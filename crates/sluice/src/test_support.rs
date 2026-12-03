@@ -17,6 +17,7 @@ use crate::repo::tests::init_repo;
 use crate::secrets::InMemorySecretStore;
 use crate::state::SandboxStore;
 use crate::supervisor::FakeProbe;
+use crate::supervisor::vmm::FakeRecoveryBoot;
 
 pub const TEST_CONFIG: &str = r#"
 [defaults]
@@ -66,6 +67,7 @@ pub fn fixture() -> Fixture {
         secrets: Box::new(secrets.clone()),
         supervisor: Box::new(FakeProbe::stopped()),
         snapshotter: Box::new(FakeSnapshotter::new()),
+        recovery: Box::new(FakeRecoveryBoot::new()),
     };
     Fixture {
         temp,

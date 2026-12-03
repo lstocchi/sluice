@@ -504,6 +504,7 @@ mod tests {
     use crate::secrets::{InMemorySecretStore, SecretStore};
     use crate::state::SandboxStore;
     use crate::supervisor::FakeProbe;
+    use crate::supervisor::vmm::FakeRecoveryBoot;
     use crate::test_support::{TEST_CONFIG, fixture};
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -676,6 +677,7 @@ mod tests {
             secrets: Box::new(secrets.clone()),
             supervisor: Box::new(FakeProbe::stopped()),
             snapshotter: Box::new(FakeSnapshotter::new()),
+            recovery: Box::new(FakeRecoveryBoot::new()),
         };
         // A secret left behind by an earlier, interrupted run must be
         // removed too, so this assertion is not vacuous.
@@ -704,6 +706,7 @@ mod tests {
             }),
             supervisor: Box::new(FakeProbe::stopped()),
             snapshotter: Box::new(FakeSnapshotter::new()),
+            recovery: Box::new(FakeRecoveryBoot::new()),
         };
         let mut options = options(&fixture.repo, "demo");
         options.env = vec!["FIRST=one".to_owned(), "SECOND=two".to_owned()];

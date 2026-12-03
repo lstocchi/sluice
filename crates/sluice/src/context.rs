@@ -11,6 +11,7 @@ use crate::ext4kit::{
 use crate::paths::SluiceHome;
 use crate::secrets::{SecretStore, open_store};
 use crate::state::SandboxStore;
+use crate::supervisor::vmm::{ExternalRecoveryBoot, RecoveryBoot};
 use crate::supervisor::{LocalProbe, SupervisorProbe};
 
 /// Everything a command may touch. Boxed trait objects keep the command
@@ -27,6 +28,8 @@ pub struct Context {
     /// guest's snapshots; `rm` uses this for the final snapshot of a
     /// stopped image, where there is nothing to freeze.
     pub snapshotter: Box<dyn Snapshotter>,
+    /// `rm`'s recovery boot, which replays a crashed image's journal.
+    pub recovery: Box<dyn RecoveryBoot>,
 }
 
 impl Context {
@@ -48,6 +51,7 @@ impl Context {
             secrets,
             supervisor,
             snapshotter: Box::new(Ext4kitSnapshotter::new()),
+            recovery: Box::new(ExternalRecoveryBoot),
         })
     }
 }

@@ -205,6 +205,19 @@ impl SluiceHome {
         self.logs_dir(name).join("vmm.log")
     }
 
+    /// The console and VMM output of `rm`'s recovery boot.
+    #[must_use]
+    pub fn recovery_log(&self, name: &str) -> PathBuf {
+        self.logs_dir(name).join("recovery.log")
+    }
+
+    /// The lock `__vmm` holds for the VM's lifetime, so two VMMs cannot
+    /// attach the same disks read-write at once.
+    #[must_use]
+    pub fn vmm_lock(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("vmm.lock")
+    }
+
     #[must_use]
     pub fn supervisor_log(&self, name: &str) -> PathBuf {
         self.logs_dir(name).join("supervisor.log")
