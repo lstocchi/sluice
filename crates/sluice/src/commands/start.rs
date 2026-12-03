@@ -141,9 +141,14 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
 }
 
 /// The hidden `__vmm` entry point: boots one sandbox's VM.
-pub fn run_vmm(ctx: &Context, name: &str) -> Result<()> {
+pub fn run_vmm(ctx: &Context, name: &str, recover: bool) -> Result<()> {
     let sandbox = ctx.store.load(name)?;
-    vmm::run(&ctx.home, &sandbox)
+    let mode = if recover {
+        vmm::BootMode::Recover
+    } else {
+        vmm::BootMode::Run
+    };
+    vmm::run(&ctx.home, &sandbox, mode)
 }
 
 fn live_status(socket_path: &Path) -> Option<sluice_proto::SandboxStatus> {
@@ -220,7 +225,7 @@ mod tests {
     #[test]
     fn the_vmm_child_refuses_a_work_disk_without_tracking_data() {
         let fixture = fixture_with_sandbox("demo");
-        let error = run_vmm(&fixture.ctx, "demo").unwrap_err();
+        let error = run_vmm(&fixture.ctx, "demo", false).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("--track"), "{text}");
     }

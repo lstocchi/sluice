@@ -179,6 +179,18 @@ impl VmmRunner for ExternalVmm {
     }
 }
 
+/// Why a VMM child boots the guest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootMode {
+    /// The normal boot: sluice-guest connects to the supervisor, places
+    /// credentials and starts the agent.
+    Run,
+    /// `sluice rm`'s recovery boot after a crash: the kernel replays the
+    /// work disk's journal on mount, sluice-guest unmounts it and powers
+    /// off. No agent, and no network or guest channel, is needed.
+    Recover,
+}
+
 /// Everything the VMM child will hand to libkrun, derived from
 /// `sandbox.toml` and the state layout. Kept separate from the libkrun
 /// calls so the configuration is unit-tested without a VM.
@@ -187,12 +199,15 @@ pub struct VmPlan {
     pub root_disk: PathBuf,
     pub work_disk: PathBuf,
     /// The gvproxy qemu-protocol endpoint the virtio-net device uses.
-    pub net_socket: PathBuf,
-    /// Where the supervisor listens for the guest channel.
-    pub guest_socket: PathBuf,
+    /// `None` in a recovery boot, which attaches no network device.
+    pub net_socket: Option<PathBuf>,
+    /// Where the supervisor listens for the guest channel. `None` in a
+    /// recovery boot, which attaches no vsock device.
+    pub guest_socket: Option<PathBuf>,
     pub console_log: PathBuf,
     pub vcpus: u8,
     pub memory_mib: u32,
+    pub mode: BootMode,
     /// Appended to libkrunfw's default command line.
     pub cmdline: String,
 }
@@ -201,7 +216,7 @@ impl VmPlan {
     /// Builds the plan for `sandbox`. The work disk's UUID comes from the
     /// ext4kit tracking sidecar, because `sluice new` creates every work
     /// disk with `--track`.
-    pub fn build(home: &SluiceHome, sandbox: &Sandbox) -> Result<Self> {
+    pub fn build(home: &SluiceHome, sandbox: &Sandbox, mode: BootMode) -> Result<Self> {
         // The label is interpolated into the kernel command line, whose
         // parser splits on whitespace: anything outside the ref-safe set
         // could add arguments such as a different `init=`. `Sandbox::load`
@@ -219,19 +234,36 @@ impl VmPlan {
         // The ext4kit records a UUID but no volume label yet, so the guest
         // is told the UUID. `root=` and `rootfstype=` are appended after
         // libkrunfw's virtiofs defaults and win as the later values.
+        // `sluice.vsock_port` stays in both modes: sluice-guest's parser
+        // requires it before it branches on `sluice.mode`, and the recover
+        // path powers off before it would open a vsock connection.
         let cmdline = format!(
             "root=/dev/vda rootfstype=ext4 rw init={GUEST_INIT} \
-             sluice.sandbox={} sluice.vsock_port={GUEST_VSOCK_PORT} sluice.work_uuid={uuid}",
-            sandbox.label
+             sluice.sandbox={} sluice.vsock_port={GUEST_VSOCK_PORT} sluice.work_uuid={uuid}{}",
+            sandbox.label,
+            match mode {
+                BootMode::Run => "",
+                BootMode::Recover => " sluice.mode=recover",
+            }
         );
+        // A recovery boot runs no agent and needs neither gvproxy nor a
+        // supervisor listener, so it attaches neither device.
+        let (net_socket, guest_socket) = match mode {
+            BootMode::Run => (
+                Some(home.gvproxy_qemu_socket(&sandbox.name)),
+                Some(home.guest_socket(&sandbox.name)),
+            ),
+            BootMode::Recover => (None, None),
+        };
         Ok(Self {
             root_disk: home.root_image(&sandbox.name),
             work_disk,
-            net_socket: home.gvproxy_qemu_socket(&sandbox.name),
-            guest_socket: home.guest_socket(&sandbox.name),
+            net_socket,
+            guest_socket,
             console_log: home.console_log(&sandbox.name),
             vcpus: sandbox.resources.cpu,
             memory_mib: sandbox.resources.mem_mib,
+            mode,
             cmdline,
         })
     }
@@ -240,7 +272,7 @@ impl VmPlan {
 /// The hidden `__vmm` child: configures libkrun, boots the guest and never
 /// returns. libkrun exits the process when the guest powers off (0) or
 /// resets (`RESET_EXIT_CODE`), which is the supervisor's whole interface.
-pub fn run(home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
+pub fn run(home: &SluiceHome, sandbox: &Sandbox, mode: BootMode) -> Result<()> {
     // libkrun logs through the `log` crate; warnings go to stderr, which
     // the supervisor captures in vmm.log (RUST_LOG does not override it).
     let _ = krun::init_log(
@@ -249,10 +281,14 @@ pub fn run(home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
         krun::LogStyle::Auto,
         krun::LogOptions::NO_ENV,
     );
-    let plan = VmPlan::build(home, sandbox)?;
+    let plan = VmPlan::build(home, sandbox, mode)?;
     eprintln!(
-        "sluice: booting sandbox '{}': root {}, work {}, {} vCPU, {} MiB",
+        "sluice: booting sandbox '{}' in {} mode: root {}, work {}, {} vCPU, {} MiB",
         sandbox.name,
+        match plan.mode {
+            BootMode::Run => "run",
+            BootMode::Recover => "recover",
+        },
         plan.root_disk.display(),
         plan.work_disk.display(),
         plan.vcpus,
@@ -275,30 +311,46 @@ pub fn run(home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
     work.set_read_only(false);
 
     // No TSI: guest INET sockets must go through gvproxy and its filter.
-    let mut vsock = krun::VsockDevice::new(GUEST_CID, krun::TsiFlags::empty())
-        .map_err(|error| anyhow::anyhow!("cannot create the vsock device: {error}"))?;
-    // `false`: the guest connects out, and libkrun dials the supervisor's
-    // unix socket at this path.
-    vsock.add_unix_port(GUEST_VSOCK_PORT, utf8(&plan.guest_socket)?, false);
+    let vsock = if let Some(guest_socket) = &plan.guest_socket {
+        let mut vsock = krun::VsockDevice::new(GUEST_CID, krun::TsiFlags::empty())
+            .map_err(|error| anyhow::anyhow!("cannot create the vsock device: {error}"))?;
+        // `false`: the guest connects out, and libkrun dials the
+        // supervisor's unix socket at this path.
+        vsock.add_unix_port(GUEST_VSOCK_PORT, utf8(guest_socket)?, false);
+        Some(vsock)
+    } else {
+        None
+    };
 
-    let net = krun::NetDevice::new_unixstream_path(
-        "net0",
-        utf8(&plan.net_socket)?,
-        &GUEST_MAC,
-        0,
-        krun::NetFlags::empty(),
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "cannot attach the gvproxy endpoint {}: {error}",
-            plan.net_socket.display()
+    let net = if let Some(net_socket) = &plan.net_socket {
+        Some(
+            krun::NetDevice::new_unixstream_path(
+                "net0",
+                utf8(net_socket)?,
+                &GUEST_MAC,
+                0,
+                krun::NetFlags::empty(),
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot attach the gvproxy endpoint {}: {error}",
+                    net_socket.display()
+                )
+            })?,
         )
-    })?;
+    } else {
+        None
+    };
 
     // The console descriptors are borrowed by libkrun and must stay open
     // for the VM's lifetime, so the files live here until `run` exits the
     // process. The supervisor creates `logs/` before it spawns this child,
-    // so the parent directory exists.
+    // but a recovery boot can start from `rm` without one, so the parent
+    // directory is created here rather than assumed.
+    if let Some(parent) = plan.console_log.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
     let console_log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -315,8 +367,12 @@ pub fn run(home: &SluiceHome, sandbox: &Sandbox) -> Result<()> {
     let mut devices = krun::MmioDeviceManager::new();
     devices.add(root);
     devices.add(work);
-    devices.add(vsock);
-    devices.add(net);
+    if let Some(vsock) = vsock {
+        devices.add(vsock);
+    }
+    if let Some(net) = net {
+        devices.add(net);
+    }
     devices.add(console);
 
     let builder = krun::VmmBuilder::new()
@@ -456,14 +512,18 @@ mod tests {
         )
         .unwrap();
 
-        let plan = VmPlan::build(&fixture.home, &sandbox).unwrap();
+        let plan = VmPlan::build(&fixture.home, &sandbox, BootMode::Run).unwrap();
         assert_eq!(plan.root_disk, fixture.home.root_image("demo"));
         assert_eq!(plan.work_disk, fixture.home.work_image("demo"));
-        assert_eq!(plan.net_socket, fixture.home.gvproxy_qemu_socket("demo"));
-        assert_eq!(plan.guest_socket, fixture.home.guest_socket("demo"));
+        assert_eq!(
+            plan.net_socket,
+            Some(fixture.home.gvproxy_qemu_socket("demo"))
+        );
+        assert_eq!(plan.guest_socket, Some(fixture.home.guest_socket("demo")));
         assert_eq!(plan.console_log, fixture.home.console_log("demo"));
         assert_eq!(plan.vcpus, sandbox.resources.cpu);
         assert_eq!(plan.memory_mib, sandbox.resources.mem_mib);
+        assert_eq!(plan.mode, BootMode::Run);
         for expected in [
             "root=/dev/vda",
             "rootfstype=ext4",
@@ -474,6 +534,37 @@ mod tests {
         ] {
             assert!(plan.cmdline.contains(expected), "{}", plan.cmdline);
         }
+        assert!(!plan.cmdline.contains("sluice.mode="), "{}", plan.cmdline);
+    }
+
+    #[test]
+    fn a_recovery_plan_asks_the_guest_for_recover_mode() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        std::fs::write(
+            fixture.home.work_sidecar("demo"),
+            r#"{"version":1,"image_uuid":"6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7"}"#,
+        )
+        .unwrap();
+
+        let plan = VmPlan::build(&fixture.home, &sandbox, BootMode::Recover).unwrap();
+        assert_eq!(plan.mode, BootMode::Recover);
+        // Neither device is attached, so neither endpoint is planned.
+        assert_eq!(plan.net_socket, None);
+        assert_eq!(plan.guest_socket, None);
+        assert!(
+            plan.cmdline.contains("sluice.mode=recover"),
+            "{}",
+            plan.cmdline
+        );
+        // The agent's boot configuration is still there; the guest parses
+        // it (including `sluice.vsock_port`) but powers off before
+        // connecting.
+        assert!(
+            plan.cmdline.contains("sluice.work_uuid="),
+            "{}",
+            plan.cmdline
+        );
     }
 
     #[test]
@@ -483,7 +574,7 @@ mod tests {
         // A hand-edited sandbox.toml could carry this; the kernel parser
         // would otherwise see `sluice.sandbox=demo` and an `init=` override.
         sandbox.label = "demo 3f9a1c init=/bin/sh".to_owned();
-        let error = VmPlan::build(&fixture.home, &sandbox).unwrap_err();
+        let error = VmPlan::build(&fixture.home, &sandbox, BootMode::Run).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("unusable label"), "{text}");
     }
@@ -492,7 +583,7 @@ mod tests {
     fn a_plan_without_a_sidecar_says_how_to_fix_it() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        let error = VmPlan::build(&fixture.home, &sandbox).unwrap_err();
+        let error = VmPlan::build(&fixture.home, &sandbox, BootMode::Recover).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("--track"), "{text}");
     }
