@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -96,6 +97,29 @@ pub fn fixture_with_sandbox(name: &str) -> Fixture {
     let fixture = fixture();
     new::run(&fixture.ctx, &options_for(&fixture.repo, name)).unwrap();
     fixture
+}
+
+/// Retries `attempt` until it succeeds, then fails the test after a while.
+///
+/// The file-lock tests expect the kernel to report a lock free as soon as
+/// the handle drops. A test running in parallel can fork in that window:
+/// the child inherits the descriptor (`O_CLOEXEC` closes it at `exec`) and
+/// keeps the lock alive until it execs, which the kernel cannot tell apart
+/// from a live holder. The window is short, so retry instead of racing it.
+pub fn retry_until_ok<T>(what: &str, mut attempt: impl FnMut() -> anyhow::Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match attempt() {
+            Ok(value) => return value,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what} still failed after 5s: {error:#}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

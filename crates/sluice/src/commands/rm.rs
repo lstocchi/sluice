@@ -418,7 +418,7 @@ fn shell_quote(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::repo::tests::{commit_file, head_sha, set_ref};
-    use crate::test_support::{fixture, fixture_with_sandbox, options_for};
+    use crate::test_support::{fixture, fixture_with_sandbox, options_for, retry_until_ok};
     use crate::{
         commands::new,
         config::Config,
@@ -463,9 +463,15 @@ mod tests {
         assert!(error.contains("a VMM still has sandbox"), "{error}");
         assert!(fixture.home.sandbox_exists("demo"));
 
-        // Releasing the lock lets the removal proceed.
+        // Releasing the lock lets the removal proceed. A test running in
+        // parallel may have forked with the lock's descriptor inherited,
+        // which keeps it held until that child execs, so the release is
+        // retried rather than assumed to be visible immediately (see
+        // `retry_until_ok`).
         drop(lock);
-        run(&fixture.ctx, "demo", false).unwrap();
+        retry_until_ok("the removal after the lock is released", || {
+            run(&fixture.ctx, "demo", false)
+        });
         assert!(!fixture.home.sandbox_exists("demo"));
     }
 

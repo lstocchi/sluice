@@ -229,7 +229,7 @@ fn gvproxy_check() -> Check {
                 "gvproxy",
                 Status::Ok,
                 format!(
-                    "{} ({version}); #687's filter is verified when egress lands (step 4)",
+                    "{} ({version}); the #687 filter is probed when a sandbox starts",
                     path.display()
                 ),
             )

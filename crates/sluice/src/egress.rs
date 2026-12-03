@@ -91,7 +91,34 @@ impl Policy {
     }
 }
 
-fn parse_entry(entry: &str) -> Result<Pattern> {
+/// Validates one domain for the runtime allowlist (`sluice egress add`).
+///
+/// The #687 REST API takes plain names and includes subdomains
+/// automatically, so a `*.` prefix is refused rather than silently
+/// stripped, and `*` (which would disable the filter) stays a decision
+/// made in the agent's config.
+pub fn runtime_entry(entry: &str) -> Result<String> {
+    let source = normalize_entry(entry)?;
+    if source == "*" {
+        bail!(
+            "`*` disables egress filtering and belongs in the agent's `egress` list, \
+             not a runtime entry"
+        );
+    }
+    if let Some(rest) = source.strip_prefix("*.") {
+        bail!(
+            "runtime entries are plain domains and include their subdomains; \
+             use {rest:?} without the `*.` prefix"
+        );
+    }
+    validate_domain(&source)?;
+    Ok(source)
+}
+
+/// Trims and lower-cases one entry, refusing the spellings that
+/// [`validate_domain`] would otherwise diagnose differently. Config and
+/// runtime entries share this so they accept exactly the same names.
+fn normalize_entry(entry: &str) -> Result<String> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         bail!("egress entry is empty");
@@ -99,7 +126,11 @@ fn parse_entry(entry: &str) -> Result<Pattern> {
     if trimmed.chars().any(char::is_whitespace) {
         bail!("egress entry contains whitespace: {entry:?}");
     }
-    let source = trimmed.to_ascii_lowercase();
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn parse_entry(entry: &str) -> Result<Pattern> {
+    let source = normalize_entry(entry)?;
     if source == "*" {
         bail!("`*` must be the only egress entry");
     }
@@ -326,6 +357,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn runtime_entries_are_plain_normalized_domains() {
+        assert_eq!(
+            runtime_entry(" API.Anthropic.COM ").unwrap(),
+            "api.anthropic.com"
+        );
+        let wildcard = runtime_entry("*.example.com").unwrap_err().to_string();
+        assert!(wildcard.contains("without the `*.`"), "{wildcard}");
+        let star = runtime_entry("*").unwrap_err().to_string();
+        assert!(star.contains("agent's `egress` list"), "{star}");
+        for entry in [
+            "",
+            "127.0.0.1",
+            "api..anthropic.com",
+            "api.anthropic.com/evil",
+        ] {
+            assert!(runtime_entry(entry).is_err(), "should reject {entry:?}");
+        }
+    }
+
+    #[test]
+    fn config_and_runtime_entries_agree_on_malformed_names() {
+        // The two entry points differ in what they mean (`*.` and `*`),
+        // but they must accept and refuse the same plain spellings: a
+        // trailing dot or embedded whitespace is refused by both.
+        for entry in [
+            "",
+            " ",
+            "api anthropic.com",
+            "api.anthropic.com.",
+            "api..anthropic.com",
+            ".anthropic.com",
+            "https://api.anthropic.com",
+        ] {
+            assert!(
+                Policy::parse(&entries(&[entry])).is_err(),
+                "the config accepted {entry:?}"
+            );
+            assert!(
+                runtime_entry(entry).is_err(),
+                "a runtime entry accepted {entry:?}"
+            );
+        }
     }
 
     #[test]

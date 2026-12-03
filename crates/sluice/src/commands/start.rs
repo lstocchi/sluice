@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::context::Context;
 use crate::egress::Policy;
+use crate::gvproxy_api::FilterApi;
 use crate::supervisor::guest;
 use crate::supervisor::network::GvproxyLauncher;
 use crate::supervisor::runtime::{self, RuntimeConfig};
@@ -124,12 +125,14 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
         guest::GuestSetup::prepare(&sandbox, agent, ctx.secrets.as_ref())
             .context("cannot prepare the guest's boot configuration")?,
     );
+    let egress_socket = ctx.home.gvproxy_services_socket(&sandbox.name);
     runtime::serve(RuntimeConfig {
         home: ctx.home.clone(),
         sandbox,
         policy,
         guest,
         network: Box::new(GvproxyLauncher::from_env()),
+        egress: Box::new(FilterApi::new(egress_socket)),
         vmm: Box::new(ExternalVmm::from_env()),
         snapshotter: Box::new(crate::ext4kit::Ext4kitSnapshotter::new()),
         snapshot_settings: crate::supervisor::snapshot::Settings {
@@ -192,6 +195,7 @@ mod tests {
             policy,
             guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
+            egress: Box::new(crate::gvproxy_api::FakeEgress::default()),
             vmm: Box::new(FakeVmm::new()),
             snapshotter: Box::new(crate::ext4kit::FakeSnapshotter::new()),
             snapshot_settings: crate::supervisor::snapshot::Settings {
