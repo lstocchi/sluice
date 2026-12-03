@@ -1,5 +1,5 @@
-//! `sluice rm`: stop the sandbox, take a final snapshot, delete the state
-//! directory, and report the refs that survive.
+//! `sluice rm`: remove a stopped sandbox, taking a final snapshot, deleting
+//! the state directory, and reporting the refs that survive.
 //!
 //! The final snapshot runs in the CLI, not in the supervisor: the VM is
 //! already stopped, so there is no guest to freeze and `before_publish`

@@ -77,12 +77,22 @@ channel: handshake, credentials, `StartAgent`, log streaming and
 behind. `list`/`inspect` probe the socket with a short timeout. See
 [supervisor.md](supervisor.md).
 
-**The supervisor owns every snapshot.** `sluice snapshot` is an RPC. The
-supervisor freezes the guest with a lease, runs ext4kit on a worker
-thread with `before_publish` gated on the host's lease and the guest's
-last acknowledgement, and thaws on every path; the host timeout and the
-guest watchdog are independent stall paths. The CLI never freezes, so a
-Ctrl-C cannot leave `/work` frozen. See [supervisor.md](supervisor.md).
+**The supervisor owns every snapshot of a running guest.** `sluice
+snapshot` is an RPC. The supervisor freezes the guest with a lease, runs
+ext4kit on a worker thread with `before_publish` gated on the host's
+lease and the guest's last acknowledgement, and thaws on every path; the
+host timeout and the guest watchdog are independent stall paths. The CLI
+never freezes, so a Ctrl-C cannot leave `/work` frozen. See
+[supervisor.md](supervisor.md).
+
+**`rm` owns the final snapshot and the recovery boot.** The VM is already
+stopped, so there is no guest to freeze: the CLI runs ext4kit with
+`before_publish` always true and scans what it published. An image the
+guest left unclean is booted once with `sluice.mode=recover`, which
+replays its journal through the kernel and powers off; the final
+snapshot is then retried. The VMM child skips its vsock and virtio-net
+devices in that mode, so the boot needs no gvproxy or supervisor. See
+[supervisor.md](supervisor.md).
 
 **Egress is generated, not passed through.** Every `egress` entry is
 validated as a DNS name, lower-cased, escaped and anchored; a leading
