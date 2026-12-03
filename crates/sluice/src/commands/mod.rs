@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod egress;
 pub mod images;
 pub mod inspect;
 pub mod list;

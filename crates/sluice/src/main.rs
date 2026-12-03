@@ -116,6 +116,9 @@ fn run() -> Result<()> {
                 print!("{}", commands::logs::run(&ctx, &name, egress)?);
             }
         }
+        CliCommand::Egress { command } => {
+            print!("{}", commands::egress::run(&ctx, &command)?);
+        }
         CliCommand::Images { command } => match command {
             ImagesCommand::List => print!("{}", commands::images::list(&ctx)?),
             ImagesCommand::Pull { agent, tag, force } => {

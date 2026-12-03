@@ -404,11 +404,29 @@ impl Session<'_> {
         ))
     }
 
+    /// Runtime entries are ephemeral: they last until the sandbox stops,
+    /// and they only matter while a VM is using the filter. After a
+    /// power-off or a crash the supervisor and its gvproxy are still
+    /// alive, so a mutation would report success without affecting
+    /// anything; refuse it instead.
+    fn require_live_vm(&self) -> Option<Response> {
+        if matches!(self.state.vm, VmState::Starting | VmState::Running) {
+            return None;
+        }
+        Some(Response::error(format!(
+            "sandbox '{}' is {}; start it before changing its egress",
+            self.sandbox.name, self.state.vm
+        )))
+    }
+
     /// Validates a runtime entry before it reaches gvproxy: the REST API
     /// has no wildcards and no regexes, only plain names.
     fn egress_add(&self, entry: &str) -> Response {
         if self.policy_disabled {
             return self.disabled_egress();
+        }
+        if let Some(response) = self.require_live_vm() {
+            return response;
         }
         match crate::egress::runtime_entry(entry) {
             Ok(domain) => match self.egress.add(&domain) {
@@ -422,6 +440,9 @@ impl Session<'_> {
     fn egress_remove(&self, entry: &str) -> Response {
         if self.policy_disabled {
             return self.disabled_egress();
+        }
+        if let Some(response) = self.require_live_vm() {
+            return response;
         }
         match crate::egress::runtime_entry(entry) {
             Ok(domain) => match self.egress.remove(&domain) {
@@ -1528,6 +1549,37 @@ mod tests {
         );
         assert_eq!(harness.egress.added(), Vec::<String>::new());
         assert_eq!(harness.egress.removed(), Vec::<String>::new());
+
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn runtime_egress_changes_are_refused_after_the_vm_stops() {
+        let harness = start_enforcing();
+        let guest = harness.guest_connects();
+        assert!(harness.fake.exit(Some(0)));
+        wait_until(|| status(&harness.socket).vm == VmState::Stopped);
+
+        let egress =
+            |request| client::call(&harness.socket, &request, Duration::from_secs(1)).unwrap();
+        let added = egress(Request::EgressAdd {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&added, Response::Error { message } if message.contains("is stopped")),
+            "{added:?}"
+        );
+        let removed = egress(Request::EgressRemove {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&removed, Response::Error { message } if message.contains("is stopped")),
+            "{removed:?}"
+        );
+        assert_eq!(harness.egress.added(), Vec::<String>::new());
+        assert_eq!(harness.egress.removed(), Vec::<String>::new());
+        // Listing stays read-only and still answers while gvproxy is up.
+        assert!(matches!(egress(Request::EgressList), Response::Ok { .. }));
 
         stop_and_join(harness, guest);
     }
