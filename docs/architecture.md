@@ -37,26 +37,32 @@ which libkrun bridges to the unix socket the supervisor listens on.
 | `secrets` | `SecretStore`; DPAPI on Windows, explicit refusal elsewhere |
 | `disk` | hole-preserving root-disk copies (`FSCTL_SET_SPARSE`/seek) |
 | `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
-| `repo` | git repository discovery and `refs/ext4kit/<label>` listing |
-| `ext4kit` | the `WorkDiskBuilder` and `ImagePuller` boundaries over ext4kit; test fakes |
-| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel and the VMM child |
+| `repo` | git repository discovery, `refs/ext4kit/<label>` listing and the review diff |
+| `ext4kit` | the `WorkDiskBuilder`, `ImagePuller` and `Snapshotter` boundaries over ext4kit; test fakes |
+| `secret_scan` | the per-snapshot scan of published blobs for injected secrets |
+| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the snapshot loop and the VMM child |
 | `context` | assembles the real dependencies once per CLI invocation |
-| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `logs`, `images list/pull`, `preflight` |
+| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `snapshot`, `diff`, `logs`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
 | `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, recover boot |
 
 ## Boundaries
 
-**ext4kit owns the image and its sidecar.** Sluice never reads either,
-with one temporary exception: the VMM child reads `image_uuid` from
-`<work>.ext4kit-tracked` to tell the guest which disk to mount, because
-the CLI does not print the UUID yet. When the ext4kit library returns
-`fs_uuid` from `tracked::create`, `new` records it in `sandbox.toml` and
-the read goes away. ext4kit is a library dependency: create, snapshot and
-OCI import go through `ext4kit::tracked`. Until those entry points are
-available, `new` and `images pull` use a temporary CLI adapter. The
-`WorkDiskBuilder` and `ImagePuller` traits are the seams that switch to
-the library calls without touching the commands.
+**ext4kit owns the image and its sidecar.** Sluice never walks either
+itself, but two exceptions open them directly: the VMM child reads
+`image_uuid` from `<work>.ext4kit-tracked` to tell the guest which disk
+to mount, because the CLI does not print the UUID yet; and
+`Ext4kitSnapshotter` opens the image and its sidecar once to classify a
+UUID mismatch with a typed reason before ext4kit opens the image again
+for the walk. When the ext4kit library returns `fs_uuid` from
+`tracked::create`, `new` records it in `sandbox.toml` and the VMM
+child's sidecar read goes away. Snapshotting goes through the ext4kit
+library (`ext4kit::tracked::snapshot`): the freeze guard has to run in-process
+between the last image read and the ref update. Creating a work disk and
+importing an OCI image still use a temporary CLI adapter until those
+library entry points land. The `WorkDiskBuilder`, `ImagePuller` and
+`Snapshotter` traits are the seams that switch without touching the
+commands.
 
 **git is read directly by sluice**, but only for repository discovery and
 for listing/deleting `refs/ext4kit/<label>` refs. Review is
@@ -70,6 +76,13 @@ channel: handshake, credentials, `StartAgent`, log streaming and
 `PowerOff`. `sluice stop` is an RPC so a CLI Ctrl-C cannot leave children
 behind. `list`/`inspect` probe the socket with a short timeout. See
 [supervisor.md](supervisor.md).
+
+**The supervisor owns every snapshot.** `sluice snapshot` is an RPC. The
+supervisor freezes the guest with a lease, runs ext4kit on a worker
+thread with `before_publish` gated on the host's lease and the guest's
+last acknowledgement, and thaws on every path; the host timeout and the
+guest watchdog are independent stall paths. The CLI never freezes, so a
+Ctrl-C cannot leave `/work` frozen. See [supervisor.md](supervisor.md).
 
 **Egress is generated, not passed through.** Every `egress` entry is
 validated as a DNS name, lower-cased, escaped and anchored; a leading
@@ -125,3 +138,12 @@ Unix build refuses to store rather than falling back to plaintext.
   that arrives in a later step (the gvproxy filter) is a warning naming
   that step; a missing libkrunfw surfaces from libkrun when the VMM
   child boots, with its own ABI check.
+- **Every freeze is followed by a thaw.** The supervisor thaws on every
+  snapshot exit path (timeout, error, channel loss), the guest thaws on
+  its own power-off path before unmounting `/work`, and its watchdog
+  thaws if the host disappears. `before_publish` blocks publication
+  whenever the host's lease or the guest's last acknowledgement says the
+  freeze was lost.
+- **A published snapshot is scanned for injected secrets.** The scan only
+  reads git; it compares the new blobs against the values sluice injected
+  (literal, base64, URL-encoded) and prints only their labels.

@@ -21,16 +21,19 @@ sluice diff demo
 This repository contains the workspace, configuration, sandbox state,
 secret store, the `new`/`list`/`inspect`/`rm` skeleton, the image cache,
 `preflight`, the egress policy, the guest-side binary (`sluice-guest`)
-with its protocol, and the per-sandbox supervisor with
-`start`/`stop`/`logs`. `start` boots the microVM with libkrun, and the
-supervisor runs the guest channel that starts the agent and streams its
-output. Snapshots and `diff` are the next change.
+with its protocol, the per-sandbox supervisor with
+`start`/`stop`/`logs`, and the snapshot loop with `snapshot` and `diff`.
+`start` boots the microVM with libkrun, the supervisor runs the guest
+channel that starts the agent and streams its output, and `snapshot`
+freezes the guest, publishes the work to `refs/ext4kit/<label>/head` and
+scans it for injected secrets.
 
 | Area | State |
 |---|---|
 | Workspace, config, state layout, labels | implemented |
 | DPAPI secret store | implemented on Windows; Unix keychain is pending |
-| `new`, `list`, `inspect`, `rm` | implemented (no final snapshot in `rm` yet) |
+| `new`, `list`, `inspect` | implemented |
+| `rm` | implemented, except the final snapshot and recovery boot |
 | `images list`, `images pull`, `preflight` | implemented |
 | egress allowlist policy + gvproxy config | implemented (startup enforcement via gvproxy; runtime add/remove is pending) |
 | ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
@@ -38,7 +41,7 @@ output. Snapshots and `diff` are the next change.
 | supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
 | libkrun 2.0 VMM child (raw disks, vsock, virtio-net, console) | implemented |
 | guest channel (handshake, credentials, agent start, log streaming) | implemented |
-| snapshots, freeze/thaw RPC, `diff` | pending |
+| snapshot loop (freeze, ext4kit, thaw, retries, secret scan) and `diff` | implemented; `--watch` is pending |
 
 Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
@@ -51,12 +54,14 @@ lifecycle in [docs/supervisor.md](docs/supervisor.md).
 
 - Rust 1.100 (pinned in `rust-toolchain.toml`)
 - [`ext4kit`](https://github.com/redhat-developer/ext4kit), for
-  `sluice new` and `sluice images pull`: until the library's tracked API
-  is available, both run the binary from `PATH` or
-  `SLUICE_EXT4KIT=/path/to/ext4kit`
-- **libkrun 2.0**, linked as the Rust crate. It is a local-checkout
-  dependency (`../../containers/libkrun/src/libkrun`) until libkrun v2
-  is published, the same way krunai tracks it.
+  `sluice new` and `sluice images pull`: until the library's create and
+  OCI-import entry points are available, both run the binary from `PATH`
+  or `SLUICE_EXT4KIT=/path/to/ext4kit`. `sluice snapshot` links ext4kit
+  as a library, pinned to a git revision (Cargo.lock records the exact
+  commit), because the freeze guard must run in-process.
+- **libkrun 2.0**, linked as the Rust crate, pinned to a git revision
+  (Cargo.lock records the exact commit) until libkrun v2 is published,
+  the same way krunai tracks it.
 - **libkrunfw ABI 6** (`libkrunfw.dll`, `libkrunfw.so.6` or
   `libkrunfw.6.dylib`) on the loader path: the VMM child loads the guest
   kernel from it at boot, and libkrun reports a missing or mismatched
@@ -129,6 +134,8 @@ sluice start demo                          # boots the VM and starts the agent
 sluice list
 sluice inspect demo
 sluice logs demo --follow
+sluice snapshot demo                       # freeze → ext4kit → thaw
+sluice diff demo                           # git diff base..head
 sluice stop demo
 sluice rm demo --discard-unsnapshotted     # until the final snapshot lands
 ```
@@ -149,6 +156,10 @@ half image that `new` would copy.
 - The freeze used during snapshots is cooperative, not a security
   boundary. Integrity rests on ext4kit's hostile-input reader and human
   review of the diff.
+- Every snapshot scans the published blobs for the values sluice
+  injected, in literal, base64 and URL-encoded forms, and warns before
+  you review. The scan bounds detection, not the agent's ability to copy
+  a secret: rotate anything it reports.
 
 The full model, including the egress filter, will be documented as it is
 built.

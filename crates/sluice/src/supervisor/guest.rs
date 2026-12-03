@@ -104,6 +104,51 @@ impl GuestSetup {
             credentials,
         })
     }
+
+    /// The literal values injected into the guest, for the per-snapshot
+    /// secret scan. Values never leave this process; only their labels
+    /// appear in a warning.
+    ///
+    /// Every agent env entry comes from the sandbox's secret store, so all
+    /// of them are secrets. Credential files are scanned both verbatim and
+    /// without trailing line endings: an agent that reads a single-line
+    /// file with `$(cat ...)` sees the trimmed form, which would otherwise
+    /// slip past the scan.
+    #[must_use]
+    pub fn secret_values(&self) -> Vec<crate::secret_scan::SecretValue> {
+        let mut values: Vec<crate::secret_scan::SecretValue> = self
+            .agent
+            .env
+            .iter()
+            .map(|(key, value)| {
+                crate::secret_scan::SecretValue::new(key.clone(), value.as_bytes().to_vec())
+            })
+            .collect();
+        for credential in &self.credentials {
+            values.push(crate::secret_scan::SecretValue::new(
+                credential.path.clone(),
+                credential.contents.clone(),
+            ));
+            let trimmed = trim_line_end(&credential.contents);
+            if trimmed.len() < credential.contents.len() && !trimmed.is_empty() {
+                values.push(crate::secret_scan::SecretValue::new(
+                    credential.path.clone(),
+                    trimmed.to_vec(),
+                ));
+            }
+        }
+        values
+    }
+}
+
+/// `bytes` without its trailing `\r`/`\n` run, which is what a shell's
+/// command substitution keeps.
+fn trim_line_end(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    &bytes[..end]
 }
 
 /// Something the guest told the supervisor, tagged with the connection it
@@ -126,6 +171,28 @@ pub enum GuestEvent {
         connection: u64,
         stream: LogStream,
         data: Vec<u8>,
+    },
+    /// The guest froze `/work` under `lease`.
+    Frozen {
+        connection: u64,
+        lease: u64,
+    },
+    /// The guest refused the freeze, or its ioctl failed.
+    FreezeFailed {
+        connection: u64,
+        lease: u64,
+        error: String,
+    },
+    /// The guest thawed `/work` under `lease` (its own watchdog included).
+    Thawed {
+        connection: u64,
+        lease: u64,
+    },
+    /// The guest could not thaw; the supervisor raises its alarm.
+    ThawFailed {
+        connection: u64,
+        lease: u64,
+        error: String,
     },
     /// A protocol or peer error worth logging but not a channel end.
     Warning {
@@ -167,6 +234,36 @@ impl GuestLink {
     /// Returns false when the channel is already closed.
     pub fn power_off(&self) -> bool {
         self.outbox.send(Message::PowerOff).is_ok()
+    }
+
+    /// A cloneable handle for the snapshot driver: it sends freeze and thaw
+    /// requests without holding the connection's reader.
+    #[must_use]
+    pub fn control(&self) -> GuestControl {
+        GuestControl {
+            outbox: self.outbox.clone(),
+        }
+    }
+}
+
+/// Sends freeze and thaw requests to one guest connection.
+#[derive(Clone, Debug)]
+pub struct GuestControl {
+    outbox: Sender<Message>,
+}
+
+impl GuestControl {
+    /// Asks the guest to freeze `/work`. `deadline_ms` is relative to the
+    /// guest's receipt.
+    pub fn freeze(&self, lease: u64, deadline_ms: u64) -> bool {
+        self.outbox
+            .send(Message::Freeze { lease, deadline_ms })
+            .is_ok()
+    }
+
+    /// Asks the guest to thaw `/work`.
+    pub fn thaw(&self, lease: u64) -> bool {
+        self.outbox.send(Message::Thaw { lease }).is_ok()
     }
 }
 
@@ -249,6 +346,18 @@ fn run(
             },
             Ok(Some(Message::AgentStarted { pid })) => GuestEvent::AgentStarted { connection, pid },
             Ok(Some(Message::AgentExited { code })) => GuestEvent::AgentExited { connection, code },
+            Ok(Some(Message::Frozen { lease })) => GuestEvent::Frozen { connection, lease },
+            Ok(Some(Message::FreezeFailed { lease, error })) => GuestEvent::FreezeFailed {
+                connection,
+                lease,
+                error,
+            },
+            Ok(Some(Message::Thawed { lease })) => GuestEvent::Thawed { connection, lease },
+            Ok(Some(Message::ThawFailed { lease, error })) => GuestEvent::ThawFailed {
+                connection,
+                lease,
+                error,
+            },
             Ok(Some(Message::Error { message })) => GuestEvent::Warning {
                 connection,
                 message,
@@ -494,6 +603,74 @@ mod tests {
             Some(Message::StartAgent)
         );
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_injected_values_are_available_to_the_secret_scan() {
+        use crate::state::{CredentialRef, EnvSecret};
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        sandbox.secrets.env.push(EnvSecret {
+            key: "API_KEY".to_owned(),
+            store_key: "sandbox/demo/env/API_KEY".to_owned(),
+        });
+        let store = InMemorySecretStore::new();
+        store
+            .put("sandbox/demo/env/API_KEY", b"value-1234")
+            .unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let credential = temp.path().join("credentials.json");
+        std::fs::write(&credential, b"{\"token\":\"abc\"}").unwrap();
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&credential).unwrap(),
+            guest: "/run/sluice/claude/.credentials.json".to_owned(),
+        });
+
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let setup = GuestSetup::prepare(&sandbox, agent, &store).unwrap();
+        let values = setup.secret_values();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values
+                .iter()
+                .any(|value| { value.label == "API_KEY" && value.value == b"value-1234" })
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| value.label.ends_with(".credentials.json"))
+        );
+    }
+
+    #[test]
+    fn a_credential_trailing_newline_is_scanned_both_ways() {
+        use crate::state::CredentialRef;
+        let fixture = fixture_with_sandbox("demo");
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        let store = InMemorySecretStore::new();
+        let temp = tempfile::TempDir::new().unwrap();
+        let credential = temp.path().join("token");
+        // A shell's `$(cat token)` drops the trailing newline, so the
+        // trimmed form must be scanned as well.
+        std::fs::write(&credential, b"token-value-123\n").unwrap();
+        sandbox.secrets.credentials.push(CredentialRef {
+            host: crate::util::normalize_host_path(&credential).unwrap(),
+            guest: "/run/sluice/token".to_owned(),
+        });
+
+        let agent = fixture.ctx.config.agent("test").unwrap();
+        let setup = GuestSetup::prepare(&sandbox, agent, &store).unwrap();
+        let values = setup.secret_values();
+        assert!(
+            values
+                .iter()
+                .any(|value| value.value == b"token-value-123\n"),
+            "{values:?}"
+        );
+        assert!(
+            values.iter().any(|value| value.value == b"token-value-123"),
+            "{values:?}"
+        );
     }
 
     #[test]

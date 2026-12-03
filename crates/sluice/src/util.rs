@@ -290,6 +290,25 @@ pub fn format_mib(mib: u64) -> String {
     }
 }
 
+/// Quotes a path for the shell on the host rendering the report. The
+/// supervisor and the CLI run on the same platform, so one form fits the
+/// shell the user will paste into: Unix gets single quotes, which stop `$`,
+/// backticks and `"` from expanding; Windows keeps double quotes, which
+/// suit cmd.exe and PowerShell for ordinary paths. A Windows path
+/// containing `$` or a backtick is still ambiguous under PowerShell, but
+/// those are vanishingly rare in a repository path.
+#[must_use]
+pub fn shell_quote(path: &str) -> String {
+    #[cfg(unix)]
+    {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+    #[cfg(not(unix))]
+    {
+        format!("\"{}\"", path.replace('"', "\"\""))
+    }
+}
+
 /// The final path component, normalized for use as an image target.
 pub fn last_component(path: &Path) -> Result<&str> {
     path.file_name()
@@ -425,5 +444,19 @@ mod tests {
         assert!(require_absolute_host(&absolute).is_ok());
         assert!(require_absolute_host(&absolute.join("..")).is_err());
         assert!(require_absolute_host(Path::new("src")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_quotes_single_quote_paths_on_unix() {
+        assert_eq!(shell_quote("/src/$x"), "'/src/$x'");
+        assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_quotes_double_quote_paths_on_windows() {
+        assert_eq!(shell_quote("C:/src"), "\"C:/src\"");
+        assert_eq!(shell_quote("C:/a\"b"), "\"C:/a\"\"b\"");
     }
 }

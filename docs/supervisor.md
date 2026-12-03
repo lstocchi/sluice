@@ -42,6 +42,7 @@ channel (`sluice-proto::rpc`):
 |---|---|
 | `Status` | `Status(SandboxStatus)`: VM state, agent state, mappings |
 | `Stop` | `Ok`; the supervisor stops its children, removes the socket and exits |
+| `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
 | `EgressList` | `Ok` with the active allowlist (or "filtering is off") |
 | `EgressAdd` / `EgressRemove` | `Error`: the #687 REST client lands next |
 
@@ -72,6 +73,40 @@ stop the agent, sync and unmount `/work` and power off. Only if that does
 not produce a VMM exit within five seconds does the supervisor signal the
 VMM child (and kill it two seconds later).
 
+## Snapshots
+
+`sluice snapshot` is an RPC; the supervisor owns the whole freeze loop
+(`supervisor/snapshot.rs`), so a Ctrl-C on the CLI cannot leave `/work`
+frozen. One snapshot runs at a time and a second request is refused.
+
+1. The supervisor sends `Freeze { lease, deadline_ms }`. The host timeout
+   (`freeze_host_timeout_ms`, 30 s by default) is shorter than the guest
+   deadline, so the host normally thaws first.
+2. On `Frozen`, the host lease is valid. ext4kit's snapshot runs on its
+   own thread while the event loop keeps routing acknowledgements and
+   timeout signals. `before_publish` publishes only while the host lease
+   is valid *and* the guest's last acknowledgement was `Frozen`.
+3. A host timeout clears the lease, sends `Thaw` and records the window;
+   the still-running ext4kit call refuses to publish. A guest watchdog
+   thaw or a closed channel blocks publication the same way.
+4. The reply is written on a clone of the CLI's connection when the
+   snapshot finishes, including the per-repository outcomes, the freeze
+   window (`Thawed` − `Frozen`) and the secret-scan warnings.
+
+`FreezeLost`, `Unstable` and a per-repository `Concurrent` get one fresh
+freeze and run. `JournalNotEmpty` under a confirmed freeze is a
+coherence bug or an agent fighting the freeze: it is surfaced, not
+retried. A UUID mismatch and a budget overrun are user decisions
+(`--ignore-uuid`, the size flags).
+
+After the run, the published blobs (`base..head`) are scanned for the
+literal, base64 and URL-encoded injected secrets; a hit is appended to
+the reply and written to `supervisor.log` without the value.
+
+`stop`, a VMM exit and a guest channel close clear the lease before
+teardown. The guest thaws itself on its power-off path, and its watchdog
+thaws if the host disappears entirely.
+
 ## Windows specifics
 
 - **AF_UNIX** is not stable in `std` on Windows, so the supervisor uses
@@ -88,14 +123,14 @@ VMM child (and kill it two seconds later).
 
 ## Current limits
 
-- **No snapshots yet.** The guest implements the freeze lease, but the
-  supervisor has no `snapshot` RPC, so `Freeze`/`Thaw` are not sent and
-  `sluice snapshot`/`diff` are the next change.
+- **`rm` has no final snapshot or recovery boot yet.** `sluice rm` still
+  refuses tracked work unless `--discard-unsnapshotted` is passed.
 - **The work disk is found by UUID from the ext4kit sidecar.** The
   transitional `ext4kit create` CLI writes no volume label and does not
   print the filesystem UUID, so the VMM child reads `image_uuid` from the
-  tracking sidecar. That is the one sidecar read sluice makes, and it goes
-  away when ext4kit's library returns `fs_uuid`.
+  tracking sidecar. That read goes away when ext4kit's library returns
+  `fs_uuid`; `Ext4kitSnapshotter` also opens the image and its sidecar
+  for its UUID pre-check, but only to classify a mismatch.
 - **Runtime egress changes are refused with a clear error** until the
   #687 REST/SSE client is added. The startup allowlist is enforced by the
   generated gvproxy configuration.

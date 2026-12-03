@@ -28,6 +28,18 @@ pub fn stop(socket: &Path) -> Result<Response> {
     call(socket, &Request::Stop, Duration::from_secs(20))
 }
 
+/// Sends a snapshot request. The reply arrives after the guest is thawed
+/// and the image has been walked, streamed and published, which can take
+/// minutes on a large work disk; the supervisor's own freeze timeouts
+/// bound the pathological cases.
+pub fn snapshot(socket: &Path, request: &sluice_proto::rpc::SnapshotRequest) -> Result<Response> {
+    call(
+        socket,
+        &Request::Snapshot(request.clone()),
+        Duration::from_secs(600),
+    )
+}
+
 /// Unwraps a response, turning `Error` into the propagated message.
 pub fn expect_ok(response: Response) -> Result<String> {
     match response {

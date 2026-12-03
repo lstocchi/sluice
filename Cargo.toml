@@ -12,6 +12,12 @@ repository = "https://github.com/lstocchi/sluice"
 [workspace.dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
+# ext4kit's snapshot API is consumed in-process: the freeze guard has to run
+# between the last image read and the ref update (`before_publish`), which a
+# CLI subprocess cannot provide. The `tracked` API is not published as a crate
+# yet, so this pins the `main` revision sluice needs; Cargo.lock records the
+# exact commit, and this switches to a released version once ext4kit has one.
+ext4kit = { git = "https://github.com/redhat-developer/ext4kit", rev = "d072433009c62d6e65d0fb3e748adab2583050a9" }
 getrandom = "0.3"
 # libkrun 2.0 (WHPX included) is not released yet, so the VMM child links
 # the Rust crate from the `main` branch, where the Windows patch has landed.

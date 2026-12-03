@@ -1,16 +1,29 @@
 //! The ext4kit boundary.
 //!
-//! ext4kit is imported as a library: `ext4kit::tracked::create` and
-//! `ext4kit::tracked::snapshot`. Neither entry point is available yet, so
-//! `new` uses a temporary CLI adapter (plain `create`) until they land.
-//! Snapshot support will go through the same trait.
+//! ext4kit is imported as a library. Snapshots run through
+//! `ext4kit::tracked::snapshot` behind [`Snapshotter`], because the freeze
+//! guard (`before_publish`) has to run in the same process between the last
+//! image read and the ref update. `new` still shells out to `ext4kit create`
+//! through [`Ext4kitCli`], and OCI images are still pulled through
+//! [`Ext4kitImagePuller`], until those library entry points are ready; the
+//! UUID is read from the sidecar for the same reason. These boundaries are
+//! traits, so the commands do not change when the CLI adapters go away.
 //!
-//! Sluice never reads the image, its sidecar, or the git refs through
-//! this boundary; it only asks for the operation and surfaces the result.
+//! Sluice never reads the image or its sidecar through this boundary; it
+//! only asks for the operation and surfaces the result. The one exception
+//! is the UUID pre-check in [`Ext4kitSnapshotter`], which opens the image
+//! once to classify a mismatch with a typed reason before ext4kit opens
+//! it again for the walk.
 
 use anyhow::{Context as _, Result, bail};
+use ext4kit::tracked::snapshot::Gate;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+#[cfg(test)]
+use std::sync::Mutex;
+#[cfg(test)]
+use std::time::Duration;
 
 use crate::state::Folder;
 
@@ -153,6 +166,288 @@ pub fn tracked_image_uuid(sidecar: &std::path::Path) -> Result<String> {
         );
     }
     Ok(uuid)
+}
+
+/// What one repository's snapshot did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RepoSnapshotOutcome {
+    /// `head` moved to this commit.
+    Published(String),
+    /// The image held the same tree as the previous head.
+    NoChanges,
+    /// Another run moved `head` while this one was building.
+    Concurrent,
+    /// The snapshot was refused or failed; the message says why.
+    Failed(String),
+}
+
+/// One repository's result, with the notes its build produced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoSnapshot {
+    pub root: String,
+    pub outcome: RepoSnapshotOutcome,
+    pub notes: Vec<String>,
+}
+
+/// A completed ext4kit snapshot run, in sluice's terms.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotReport {
+    pub label: String,
+    pub repos: Vec<RepoSnapshot>,
+    /// Run-level notes: untracked mappings, the UUID override.
+    pub notes: Vec<String>,
+    /// The gates an `--allow-unstable` run published despite.
+    pub gates: Vec<String>,
+}
+
+impl SnapshotReport {
+    /// Whether any repository lost its compare-and-swap, which a retry can
+    /// resolve.
+    #[must_use]
+    pub fn has_concurrent(&self) -> bool {
+        self.repos
+            .iter()
+            .any(|repo| repo.outcome == RepoSnapshotOutcome::Concurrent)
+    }
+}
+
+/// The categories sluice branches on when a snapshot fails as a whole.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotFailureKind {
+    /// The stability check found writes during the run; retry once.
+    Unstable,
+    /// The freeze was lost before publication; retry once.
+    FreezeLost,
+    /// A repository's compare-and-swap lost the race; a retry is
+    /// self-healing.
+    Concurrent,
+    /// The journal still holds transactions under a confirmed freeze;
+    /// surface it, because this is a coherence bug or an agent fighting
+    /// the freeze.
+    JournalNotEmpty,
+    /// The image UUID disagrees with the sidecar; the user decides with
+    /// `--ignore-uuid`.
+    UuidMismatch,
+    /// The run would stream more than its budget; the user decides the
+    /// limits.
+    BudgetExceeded,
+    /// The image could not be read at all.
+    Reader,
+    /// Anything else: a build error, a git error.
+    Other,
+}
+
+impl SnapshotFailureKind {
+    /// Whether a fresh freeze and run may succeed without user input.
+    #[must_use]
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Unstable | Self::FreezeLost | Self::Concurrent)
+    }
+}
+
+/// A run-level snapshot failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotFailure {
+    pub kind: SnapshotFailureKind,
+    pub message: String,
+}
+
+impl SnapshotFailure {
+    #[must_use]
+    pub fn new(kind: SnapshotFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// Everything one snapshot run needs from ext4kit.
+pub struct SnapshotSpec {
+    pub image: PathBuf,
+    pub allow_unstable: bool,
+    pub ignore_uuid: bool,
+    /// Per-blob limit; a larger file is reported and left out.
+    pub max_blob_bytes: u64,
+    /// Per-run budget; `None` uses the image's size.
+    pub max_total_bytes: Option<u64>,
+    /// A crash-recovered image (`needs_recovery` set, journal empty) is a
+    /// crash marker rather than a lost freeze.
+    pub crash_recovery_ok: bool,
+    /// Checked immediately before the compare-and-swap; returning `false`
+    /// refuses publication.
+    pub before_publish: Box<dyn Fn() -> bool>,
+}
+
+/// The snapshot operation, behind a trait so the supervisor's freeze logic
+/// is tested without an ext4 image or a git repository.
+pub trait Snapshotter: Send + Sync {
+    fn snapshot(&self, spec: SnapshotSpec) -> Result<SnapshotReport, SnapshotFailure>;
+}
+
+impl<T: Snapshotter + ?Sized> Snapshotter for std::sync::Arc<T> {
+    fn snapshot(&self, spec: SnapshotSpec) -> Result<SnapshotReport, SnapshotFailure> {
+        (**self).snapshot(spec)
+    }
+}
+
+/// The library-backed snapshotter: the only implementation in production.
+///
+/// The image is opened once to classify the run-level refusals (UUID,
+/// journal and freeze state) with their real reasons rather than by
+/// matching ext4kit's error text; ext4kit then opens it again for the
+/// walk.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4kitSnapshotter;
+
+impl Ext4kitSnapshotter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Snapshotter for Ext4kitSnapshotter {
+    fn snapshot(&self, spec: SnapshotSpec) -> Result<SnapshotReport, SnapshotFailure> {
+        use ext4kit::ext4::reader::ImageReader;
+        use ext4kit::tracked::sidecar::{self, Sidecar};
+        use ext4kit::tracked::snapshot::{self, RepoOutcome, SnapshotOptions};
+
+        let (reader, state) = ImageReader::open(&spec.image).map_err(|error| {
+            SnapshotFailure::new(
+                SnapshotFailureKind::Reader,
+                format!("cannot read {}: {error:#}", spec.image.display()),
+            )
+        })?;
+        let sidecar = Sidecar::load(&spec.image).map_err(|error| {
+            SnapshotFailure::new(
+                SnapshotFailureKind::Reader,
+                format!(
+                    "cannot read the tracking sidecar of {}: {error:#}",
+                    spec.image.display()
+                ),
+            )
+        })?;
+        let found = sidecar::uuid_hex(&reader.fs_uuid());
+        if found != sidecar.image_uuid && !spec.ignore_uuid {
+            return Err(SnapshotFailure::new(
+                SnapshotFailureKind::UuidMismatch,
+                format!(
+                    "the image UUID {found} does not match the tracking sidecar's {}; \
+                     pass --ignore-uuid to snapshot it anyway",
+                    sidecar.image_uuid
+                ),
+            ));
+        }
+
+        // The same state gates ext4kit applies before its walk. Classifying
+        // them here keeps the typed reason instead of ext4kit's prose.
+        let gates = snapshot::state_gates(&state, spec.crash_recovery_ok);
+        if !gates.is_empty() && !spec.allow_unstable {
+            let kind = match gates.first() {
+                Some(Gate::JournalNotEmpty) => SnapshotFailureKind::JournalNotEmpty,
+                Some(Gate::FreezeLost | Gate::BeforePublish) => SnapshotFailureKind::FreezeLost,
+                Some(Gate::Unstable) | None => SnapshotFailureKind::Unstable,
+            };
+            return Err(SnapshotFailure::new(
+                kind,
+                format!(
+                    "refusing to snapshot {}: {}",
+                    spec.image.display(),
+                    gate_text(&gates)
+                ),
+            ));
+        }
+
+        let options = SnapshotOptions {
+            max_blob_bytes: spec.max_blob_bytes,
+            max_total_bytes: spec.max_total_bytes.unwrap_or_else(|| {
+                std::fs::metadata(&spec.image).map_or(u64::MAX, |meta| meta.len())
+            }),
+            unix_time: crate::util::now_unix(),
+            allow_unstable: spec.allow_unstable,
+            ignore_uuid: spec.ignore_uuid,
+            crash_recovery_ok: spec.crash_recovery_ok,
+            before_publish: Some(spec.before_publish),
+            after_build: None,
+            dry_run: false,
+        };
+        let outcome =
+            snapshot::snapshot(&spec.image, &options).map_err(|error| classify_error(&error))?;
+        Ok(SnapshotReport {
+            label: sidecar.label,
+            repos: outcome
+                .repos
+                .into_iter()
+                .map(|report| RepoSnapshot {
+                    root: report.root,
+                    outcome: match report.outcome {
+                        RepoOutcome::Published(sha) => RepoSnapshotOutcome::Published(sha),
+                        RepoOutcome::NoChanges => RepoSnapshotOutcome::NoChanges,
+                        RepoOutcome::Concurrent => RepoSnapshotOutcome::Concurrent,
+                        RepoOutcome::Failed(reason) => RepoSnapshotOutcome::Failed(reason),
+                        RepoOutcome::Planned(_) => {
+                            RepoSnapshotOutcome::Failed("unexpected dry-run plan".to_owned())
+                        }
+                    },
+                    notes: report.notes,
+                })
+                .collect(),
+            notes: outcome.notes,
+            gates: outcome.gates.iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
+/// Joins the gate remedies for a refusal message.
+fn gate_text(gates: &[Gate]) -> String {
+    gates
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether `message` carries ext4kit's `Display` text for `gate`.
+///
+/// Matching the gate's own text (rather than a hand-copied fragment) keeps
+/// the retry classification correct if ext4kit rewords a remedy.
+fn mentions_gate(message: &str, gate: Gate) -> bool {
+    message.contains(&gate.to_string())
+}
+
+/// Whether ext4kit refused a repository's publication because the
+/// wrapper's `before_publish` hook said the freeze lease was gone.
+#[must_use]
+pub fn refused_before_publish(reason: &str) -> bool {
+    mentions_gate(reason, Gate::BeforePublish)
+}
+
+/// Classifies a run-level ext4kit error for the retry policy.
+///
+/// Run-level state and UUID refusals are classified before the call; what
+/// remains is a budget overrun (a typed error), a gate refusal (state or
+/// `before_publish`), or a build or git failure.
+fn classify_error(error: &anyhow::Error) -> SnapshotFailure {
+    let message = format!("{error:#}");
+    if error
+        .downcast_ref::<ext4kit::tracked::commit::BudgetExceeded>()
+        .is_some()
+    {
+        return SnapshotFailure::new(SnapshotFailureKind::BudgetExceeded, message);
+    }
+    let kind = if mentions_gate(&message, Gate::BeforePublish)
+        || mentions_gate(&message, Gate::FreezeLost)
+    {
+        SnapshotFailureKind::FreezeLost
+    } else if mentions_gate(&message, Gate::JournalNotEmpty) {
+        SnapshotFailureKind::JournalNotEmpty
+    } else if mentions_gate(&message, Gate::Unstable) {
+        SnapshotFailureKind::Unstable
+    } else {
+        SnapshotFailureKind::Other
+    };
+    SnapshotFailure::new(kind, message)
 }
 
 /// The image import sluice needs to populate the cache.
@@ -369,6 +664,112 @@ impl WorkDiskBuilder for FakeWorkDiskBuilder {
     }
 }
 
+/// A snapshotter that answers with canned outcomes and records what the
+/// caller checked, so the supervisor's freeze logic needs neither ext4kit
+/// nor a git repository.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeSnapshotter {
+    outcomes: Mutex<std::collections::VecDeque<Result<SnapshotReport, SnapshotFailure>>>,
+    calls: Mutex<Vec<RecordedSnapshotCall>>,
+    delay: Mutex<Duration>,
+}
+
+/// One call the fake saw, with the answer `before_publish` gave.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordedSnapshotCall {
+    pub allow_unstable: bool,
+    pub before_publish: bool,
+}
+
+#[cfg(test)]
+impl FakeSnapshotter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answers each call with the next outcome; the last one repeats.
+    #[must_use]
+    pub fn with_outcomes(outcomes: Vec<Result<SnapshotReport, SnapshotFailure>>) -> Self {
+        Self {
+            outcomes: Mutex::new(outcomes.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Fails every call with `kind`.
+    #[must_use]
+    pub fn failing(kind: SnapshotFailureKind) -> Self {
+        Self::with_outcomes(vec![Err(SnapshotFailure::new(kind, "canned failure"))])
+    }
+
+    /// Waits before checking `before_publish`, so a test can fire the host
+    /// timeout mid-run.
+    #[must_use]
+    pub fn delaying(self, delay: Duration) -> Self {
+        *self.delay.lock().unwrap() = delay;
+        self
+    }
+
+    #[must_use]
+    pub fn calls(&self) -> Vec<RecordedSnapshotCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// A report with one published repository, for tests.
+#[cfg(test)]
+#[must_use]
+pub fn fake_snapshot_report() -> SnapshotReport {
+    SnapshotReport {
+        label: "demo-3f9a1c".to_owned(),
+        repos: vec![RepoSnapshot {
+            root: "C:/src".to_owned(),
+            outcome: RepoSnapshotOutcome::Published("abc1234".to_owned()),
+            notes: Vec::new(),
+        }],
+        notes: Vec::new(),
+        gates: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl Snapshotter for FakeSnapshotter {
+    fn snapshot(&self, spec: SnapshotSpec) -> Result<SnapshotReport, SnapshotFailure> {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let before_publish = (spec.before_publish)();
+        self.calls.lock().unwrap().push(RecordedSnapshotCall {
+            allow_unstable: spec.allow_unstable,
+            before_publish,
+        });
+        // Mimic ext4kit: a refused hook aborts publication unless the run
+        // was explicitly allowed to be unstable.
+        if !before_publish && !spec.allow_unstable {
+            return Err(SnapshotFailure::new(
+                SnapshotFailureKind::FreezeLost,
+                "before_publish refused publication",
+            ));
+        }
+        let outcome = {
+            let mut outcomes = self.outcomes.lock().unwrap();
+            if outcomes.len() > 1 {
+                outcomes.pop_front()
+            } else {
+                outcomes.front().cloned()
+            }
+        };
+        match outcome {
+            Some(outcome) => outcome,
+            None => Ok(fake_snapshot_report()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +827,110 @@ mod tests {
         std::fs::remove_file(&sidecar).unwrap();
         let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
         assert!(error.contains("--track"), "{error}");
+    }
+
+    #[test]
+    fn the_report_knows_which_repositories_did_not_publish() {
+        let mut report = fake_snapshot_report();
+        assert!(!report.has_concurrent());
+
+        report.repos[0].outcome = RepoSnapshotOutcome::Concurrent;
+        assert!(report.has_concurrent());
+
+        report.repos[0].outcome = RepoSnapshotOutcome::Failed("boom".to_owned());
+        assert!(!report.has_concurrent());
+    }
+
+    #[test]
+    fn run_level_errors_are_classified_for_the_retry_policy() {
+        // ext4kit wraps a fired gate in its own refusal text; the
+        // classifier matches the gate's `Display` string, not prose that
+        // happens to appear alongside it.
+        let refusal = |gate: Gate| anyhow::anyhow!("refusing to snapshot work.img: {gate}");
+        assert_eq!(
+            classify_error(&refusal(Gate::BeforePublish)).kind,
+            SnapshotFailureKind::FreezeLost
+        );
+        assert_eq!(
+            classify_error(&refusal(Gate::JournalNotEmpty)).kind,
+            SnapshotFailureKind::JournalNotEmpty
+        );
+        assert_eq!(
+            classify_error(&refusal(Gate::FreezeLost)).kind,
+            SnapshotFailureKind::FreezeLost
+        );
+        assert_eq!(
+            classify_error(&refusal(Gate::Unstable)).kind,
+            SnapshotFailureKind::Unstable
+        );
+        assert_eq!(
+            classify_error(&anyhow::anyhow!("fast-import failed")).kind,
+            SnapshotFailureKind::Other
+        );
+        // A bare fragment without the full gate text is not enough.
+        assert_eq!(
+            classify_error(&anyhow::anyhow!("before_publish refused publication")).kind,
+            SnapshotFailureKind::Other
+        );
+    }
+
+    #[test]
+    fn only_freeze_and_stability_failures_are_retryable() {
+        for kind in [
+            SnapshotFailureKind::FreezeLost,
+            SnapshotFailureKind::Unstable,
+            SnapshotFailureKind::Concurrent,
+        ] {
+            assert!(kind.retryable(), "{kind:?}");
+        }
+        for kind in [
+            SnapshotFailureKind::JournalNotEmpty,
+            SnapshotFailureKind::UuidMismatch,
+            SnapshotFailureKind::BudgetExceeded,
+            SnapshotFailureKind::Reader,
+            SnapshotFailureKind::Other,
+        ] {
+            assert!(!kind.retryable(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_fake_honours_before_publish_and_records_the_answer() {
+        let snapshotter = FakeSnapshotter::new();
+        let image = PathBuf::from("work.img");
+        let refused = snapshotter.snapshot(SnapshotSpec {
+            image: image.clone(),
+            allow_unstable: false,
+            ignore_uuid: false,
+            max_blob_bytes: 1,
+            max_total_bytes: None,
+            crash_recovery_ok: false,
+            before_publish: Box::new(|| false),
+        });
+        assert_eq!(refused.unwrap_err().kind, SnapshotFailureKind::FreezeLost);
+
+        let allowed = snapshotter.snapshot(SnapshotSpec {
+            image,
+            allow_unstable: false,
+            ignore_uuid: false,
+            max_blob_bytes: 1,
+            max_total_bytes: None,
+            crash_recovery_ok: false,
+            before_publish: Box::new(|| true),
+        });
+        allowed.unwrap();
+        assert_eq!(
+            snapshotter.calls(),
+            vec![
+                RecordedSnapshotCall {
+                    allow_unstable: false,
+                    before_publish: false
+                },
+                RecordedSnapshotCall {
+                    allow_unstable: false,
+                    before_publish: true
+                },
+            ]
+        );
     }
 }

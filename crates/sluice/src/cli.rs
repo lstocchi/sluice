@@ -90,6 +90,38 @@ pub enum CliCommand {
         name: String,
     },
 
+    /// Freeze the guest, snapshot the work disk and unfreeze.
+    Snapshot {
+        /// Sandbox name.
+        name: String,
+
+        /// Publish even when ext4kit's stability gates fired.
+        #[arg(long)]
+        allow_unstable: bool,
+
+        /// Publish even when the image UUID does not match its sidecar.
+        #[arg(long)]
+        ignore_uuid: bool,
+
+        /// Largest file included in the snapshot, in MiB.
+        #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+        max_blob_size: Option<u64>,
+
+        /// Total bytes one snapshot may stream, in MiB.
+        #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
+        max_total_size: Option<u64>,
+    },
+
+    /// Show git diff base..head for the sandbox's mapped repositories.
+    Diff {
+        /// Sandbox name.
+        name: String,
+
+        /// Restrict the diff to a host folder (or a folder inside one).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
+
     /// Show the console and agent logs.
     Logs {
         /// Sandbox name.
@@ -249,6 +281,78 @@ mod tests {
         ));
         let cli = Cli::try_parse_from(["sluice", "__vmm", "demo"]).unwrap();
         assert!(matches!(cli.command, CliCommand::Vmm { ref name } if name == "demo"));
+    }
+
+    #[test]
+    fn snapshot_rejects_zero_budgets_and_accepts_positive_ones() {
+        for flag in ["--max-blob-size", "--max-total-size"] {
+            assert!(
+                Cli::try_parse_from(["sluice", "snapshot", "demo", flag, "0"]).is_err(),
+                "{flag} 0 must be refused"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "sluice",
+            "snapshot",
+            "demo",
+            "--max-blob-size",
+            "1",
+            "--max-total-size",
+            "2048",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Snapshot {
+                ref name,
+                max_blob_size: Some(1),
+                max_total_size: Some(2048),
+                ..
+            } if name == "demo"
+        ));
+    }
+
+    #[test]
+    fn snapshot_and_diff_parse() {
+        let cli = Cli::try_parse_from([
+            "sluice",
+            "snapshot",
+            "demo",
+            "--allow-unstable",
+            "--ignore-uuid",
+            "--max-blob-size",
+            "10",
+            "--max-total-size",
+            "20",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Snapshot {
+                ref name,
+                allow_unstable: true,
+                ignore_uuid: true,
+                max_blob_size: Some(10),
+                max_total_size: Some(20),
+            } if name == "demo"
+        ));
+
+        let cli = Cli::try_parse_from(["sluice", "diff", "demo", "--path", "C:/src/sub"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Diff {
+                ref name,
+                path: Some(ref path),
+            } if name == "demo" && path == "C:/src/sub"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "diff", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Diff {
+                ref name,
+                path: None
+            } if name == "demo"
+        ));
     }
 
     #[test]

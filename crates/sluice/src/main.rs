@@ -12,6 +12,7 @@ mod ext4kit;
 mod label;
 mod paths;
 mod repo;
+mod secret_scan;
 mod secrets;
 mod state;
 mod supervisor;
@@ -81,6 +82,28 @@ fn run() -> Result<()> {
         }
         CliCommand::Start { name } => print!("{}", commands::start::run(&ctx, &name)?),
         CliCommand::Stop { name } => print!("{}", commands::stop::run(&ctx, &name)?),
+        CliCommand::Snapshot {
+            name,
+            allow_unstable,
+            ignore_uuid,
+            max_blob_size,
+            max_total_size,
+        } => {
+            let report = commands::snapshot::run(
+                &ctx,
+                &name,
+                &commands::snapshot::SnapshotOptions {
+                    allow_unstable,
+                    ignore_uuid,
+                    max_blob_size_mib: max_blob_size,
+                    max_total_size_mib: max_total_size,
+                },
+            )?;
+            print!("{report}");
+        }
+        CliCommand::Diff { name, path } => {
+            print!("{}", commands::diff::run(&ctx, &name, path.as_deref())?);
+        }
         CliCommand::Logs {
             name,
             follow,
