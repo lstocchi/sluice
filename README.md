@@ -46,7 +46,6 @@ egress allowlist can be inspected and changed with `sluice egress`.
 | guest channel (handshake, credentials, agent start, log streaming) | implemented |
 | snapshot loop (freeze, ext4kit, thaw, retries, secret scan) and `diff` | implemented; `--watch` is pending |
 
-Changes are recorded in [docs/implementation-log.md](docs/implementation-log.md).
 The architecture and the current boundaries are in
 [docs/architecture.md](docs/architecture.md); the guest protocol and the
 freeze lease are described in [docs/guest-channel.md](docs/guest-channel.md),
