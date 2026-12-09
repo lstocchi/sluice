@@ -64,6 +64,7 @@ pub fn mount_work(config: &GuestConfig) -> Result<Mount> {
         Path::new("/work"),
         "ext4",
         None,
+        0,
     )?;
     Ok(Mount { mounted: true })
 }

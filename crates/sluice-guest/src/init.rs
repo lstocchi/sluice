@@ -12,16 +12,19 @@ use std::path::Path;
 /// Mounts `/proc`, `/sys`, `/dev` and the `/run` tmpfs, then creates the
 /// credential root.
 pub fn early_init() -> Result<()> {
-    mount_filesystem("proc", Path::new("/proc"), "proc", None)?;
-    mount_filesystem("sysfs", Path::new("/sys"), "sysfs", None)?;
-    mount_filesystem("devtmpfs", Path::new("/dev"), "devtmpfs", None)?;
+    mount_filesystem("proc", Path::new("/proc"), "proc", None, 0)?;
+    mount_filesystem("sysfs", Path::new("/sys"), "sysfs", None, 0)?;
+    mount_filesystem("devtmpfs", Path::new("/dev"), "devtmpfs", None, 0)?;
     // Credentials land here, so keep the tmpfs from ever being executable or
-    // carrying device nodes (standard PID-1 hygiene).
+    // carrying device nodes (standard PID-1 hygiene). `nosuid`, `nodev` and
+    // `noexec` are VFS mount flags, not tmpfs options: passing them as data
+    // makes the kernel reject the mount with EINVAL.
     mount_filesystem(
         "tmpfs",
         Path::new("/run"),
         "tmpfs",
-        Some("mode=0755,nosuid,nodev,noexec"),
+        Some("mode=0755"),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
     )?;
     let credential_root = Path::new(crate::credentials::TMPFS_ROOT);
     fs::create_dir_all(credential_root)
@@ -37,6 +40,7 @@ pub fn mount_filesystem(
     target: &Path,
     filesystem: &str,
     data: Option<&str>,
+    flags: libc::c_ulong,
 ) -> Result<()> {
     fs::create_dir_all(target).with_context(|| format!("cannot create {}", target.display()))?;
     let source = CString::new(source).context("mount source contains a NUL")?;
@@ -57,7 +61,7 @@ pub fn mount_filesystem(
             source.as_ptr(),
             target_c.as_ptr(),
             filesystem.as_ptr(),
-            0,
+            flags,
             data_ptr.cast(),
         )
     };
