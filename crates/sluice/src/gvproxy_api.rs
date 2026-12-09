@@ -62,15 +62,26 @@ impl<T: EgressAdmin + ?Sized> EgressAdmin for std::sync::Arc<T> {
 /// The filter's view of the allowlist.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Allowlist {
-    /// Entries added at runtime, as plain domain names.
-    #[serde(default)]
+    /// Entries added at runtime, as plain domain names. gvproxy encodes
+    /// an empty slice as `null`, so a missing or null field is empty.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub domains: Vec<AllowEntry>,
     /// The regex patterns from the generated config (`outboundAllow`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub config_patterns: Vec<String>,
     /// Whether the filter is denying names not on either list.
     #[serde(default)]
     pub enforced: bool,
+}
+
+/// Reads a field that gvproxy may serialise as `null` (Go's encoding/json
+/// writes a nil slice that way) as its default value.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Allowlist {
@@ -480,6 +491,40 @@ mod tests {
             request.starts_with("GET /services/filter/allowlist HTTP/1.1"),
             "{request}"
         );
+    }
+
+    #[test]
+    fn null_runtime_and_config_lists_parse_as_empty() {
+        // A filter with only config patterns serialises the empty runtime
+        // slice as null; Go writes nil slices that way. This is the reply
+        // of a fresh sandbox whose agent has an allowlist but no runtime
+        // additions.
+        let dir = TempDir::new().unwrap();
+        let (api, server) = serve_once(
+            &dir,
+            response(
+                "200 OK",
+                r#"{"config_patterns":["^api\\.anthropic\\.com$"],"domains":null,"enforced":true}"#,
+            ),
+        );
+        let allowlist = api.allowlist().unwrap();
+        assert!(allowlist.enforced);
+        assert_eq!(allowlist.domains, Vec::<AllowEntry>::new());
+        assert_eq!(allowlist.config_patterns, [r"^api\.anthropic\.com$"]);
+        server.join().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let (api, server) = serve_once(
+            &dir,
+            response(
+                "200 OK",
+                r#"{"config_patterns":null,"domains":null,"enforced":false}"#,
+            ),
+        );
+        let allowlist = api.allowlist().unwrap();
+        assert_eq!(allowlist.domains, Vec::<AllowEntry>::new());
+        assert_eq!(allowlist.config_patterns, Vec::<String>::new());
+        server.join().unwrap();
     }
 
     #[test]
