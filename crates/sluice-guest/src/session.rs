@@ -159,6 +159,10 @@ pub fn run() -> Result<()> {
     watchdog.stop();
     thaw_before_exit(&book, freezer.as_ref(), &sender);
     shutdown_agent(&agents, &event_rx);
+    // The freezer holds an open descriptor on /work for the freeze ioctls.
+    // umount(2) reports EBUSY while any descriptor on the mount is open,
+    // including this one, and nothing below needs it.
+    drop(freezer);
     mount::sync();
     if let Err(error) = work.unmount() {
         eprintln!("sluice-guest: {error:#}");
