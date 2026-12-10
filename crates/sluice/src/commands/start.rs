@@ -20,8 +20,43 @@ use crate::supervisor::{client, socket};
 /// completed the channel handshake; a cold kernel boot is a few seconds.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// What one `start` did. `main` uses `vm_running` to decide whether to
+/// open the console.
+#[derive(Debug)]
+pub struct StartReport {
+    pub message: String,
+    pub vm_running: bool,
+}
+
+/// Opens the agent console. On Windows this is a separate console window,
+/// so the shell that ran `start` stays usable and can `attach` again later.
+/// On other platforms there is no portable terminal emulator, so the
+/// console attaches in the current terminal.
+pub fn open_console(ctx: &Context, name: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().context("cannot find the sluice executable")?;
+        let mut args: Vec<std::ffi::OsString> = Vec::new();
+        if let Some(root) = ctx.home.root_override() {
+            args.push("--home".into());
+            args.push(root.as_os_str().to_owned());
+        }
+        args.push("attach".into());
+        args.push(name.into());
+        // Keep the new window open on failure; otherwise a socket error
+        // would flash past before it could be read.
+        args.push("--hold-on-error".into());
+        crate::supervisor::socket::spawn_console(&exe, &args, &format!("sluice: {name}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        super::attach::run(ctx, name)
+    }
+}
+
 /// Starts a detached supervisor and waits for the VM state to settle.
-pub fn run(ctx: &Context, name: &str) -> Result<String> {
+pub fn run(ctx: &Context, name: &str) -> Result<StartReport> {
     let sandbox = ctx.store.load(name)?;
     // Fail before spawning a supervisor that would boot a VM the agent
     // cannot authenticate in (a removed credential file, a missing secret
@@ -46,15 +81,23 @@ pub fn run(ctx: &Context, name: &str) -> Result<String> {
         None
     });
     if let Some(status) = status {
-        return Ok(match status.vm {
-            VmState::Running | VmState::Starting => {
-                format!("sandbox '{name}' is already {}\n", status.vm)
-            }
-            state => format!(
-                "sandbox '{name}' has a live supervisor but the VM is {state}; \
-                 run `sluice stop {name}` first\n"
-            ),
-        });
+        return match status.vm {
+            VmState::Running => Ok(StartReport {
+                message: format!("sandbox '{name}' is already running\n"),
+                vm_running: true,
+            }),
+            // A previous `start` (perhaps `--no-attach`) is still booting.
+            // Settle on that supervisor instead of spawning a second one,
+            // so this invocation can still open the console.
+            VmState::Starting => wait_until_running(ctx, name, &socket_path),
+            state => Ok(StartReport {
+                message: format!(
+                    "sandbox '{name}' has a live supervisor but the VM is {state}; \
+                     run `sluice stop {name}` first\n"
+                ),
+                vm_running: false,
+            }),
+        };
     }
     let pid_path = ctx.home.supervisor_pid(name);
     if let Some(pid) = socket::read_pid(&pid_path)
@@ -70,13 +113,19 @@ pub fn run(ctx: &Context, name: &str) -> Result<String> {
     fs::create_dir_all(ctx.home.logs_dir(name))?;
 
     let exe = std::env::current_exe().context("cannot find the sluice executable")?;
-    let log = ctx.home.supervisor_log(name);
     socket::spawn_detached(&exe, name, ctx.home.root_override())?;
+    wait_until_running(ctx, name, &socket_path)
+}
 
+/// Waits for the supervisor's VM to reach `running`. A cold kernel boot
+/// takes a few seconds; a guest that never connects is reported with the
+/// logs that explain why, rather than hanging `start`.
+fn wait_until_running(ctx: &Context, name: &str, socket_path: &Path) -> Result<StartReport> {
+    let log = ctx.home.supervisor_log(name);
     let deadline = Instant::now() + START_TIMEOUT;
     let mut settled = false;
     loop {
-        if let Some(status) = live_status(&socket_path) {
+        if let Some(status) = live_status(socket_path) {
             match status.vm {
                 // Give a VMM that dies right after the handshake a chance
                 // to report its exit before claiming success.
@@ -85,7 +134,10 @@ pub fn run(ctx: &Context, name: &str) -> Result<String> {
                     std::thread::sleep(Duration::from_millis(300));
                 }
                 VmState::Running => {
-                    return Ok(format!("started sandbox '{name}' ({})\n", status.vm));
+                    return Ok(StartReport {
+                        message: format!("started sandbox '{name}' ({})\n", status.vm),
+                        vm_running: true,
+                    });
                 }
                 VmState::Starting | VmState::Unknown => {}
                 VmState::Crashed => bail!(
@@ -174,49 +226,73 @@ fn tail(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::commands::stop;
-    use crate::supervisor::network::NoopLauncher;
-    use crate::supervisor::vmm::FakeVmm;
+    use crate::state::Sandbox;
     use crate::test_support::fixture_with_sandbox;
-    use std::sync::Arc;
+    use sluice_proto::rpc::{Request, Response};
+    use sluice_proto::{AgentState, SandboxStatus, read_frame, write_frame};
+
+    /// Answers `Request::Status` with one scripted state per probe, so a
+    /// test can walk a supervisor through its boot without a guest.
+    fn status_server(
+        path: &Path,
+        sandbox: &Sandbox,
+        states: Vec<VmState>,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = socket::bind(path).unwrap();
+        let sandbox = sandbox.clone();
+        std::thread::spawn(move || {
+            for vm in states {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(matches!(
+                    read_frame::<Request>(&mut stream).unwrap(),
+                    Some(Request::Status)
+                ));
+                write_frame(
+                    &mut stream,
+                    &Response::Status(SandboxStatus {
+                        name: sandbox.name.clone(),
+                        agent: sandbox.agent.clone(),
+                        label: sandbox.label.clone(),
+                        vm,
+                        agent_state: AgentState::NotStarted,
+                        mappings: Vec::new(),
+                    }),
+                )
+                .unwrap();
+            }
+        })
+    }
 
     #[test]
     fn start_reports_an_already_running_sandbox() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        let agent = fixture.ctx.config.agent("test").unwrap();
-        let policy = Policy::parse(&agent.egress).unwrap();
-        let guest = Arc::new(
-            guest::GuestSetup::prepare(&sandbox, agent, fixture.ctx.secrets.as_ref()).unwrap(),
+        let server = status_server(
+            &fixture.home.supervisor_socket("demo"),
+            &sandbox,
+            vec![VmState::Running],
         );
-        let socket_path = fixture.home.supervisor_socket("demo");
-        let config = RuntimeConfig {
-            home: fixture.home.clone(),
-            sandbox,
-            policy,
-            guest,
-            network: Box::new(Arc::new(NoopLauncher::default())),
-            egress: Box::new(crate::gvproxy_api::FakeEgress::default()),
-            vmm: Box::new(FakeVmm::new()),
-            snapshotter: Box::new(crate::ext4kit::FakeSnapshotter::new()),
-            snapshot_settings: crate::supervisor::snapshot::Settings {
-                host_timeout: Duration::from_secs(2),
-                guest_deadline: Duration::from_secs(3),
-                retries: 1,
-            },
-        };
-        let handle = std::thread::spawn(move || runtime::serve(config));
-        for _ in 0..200 {
-            if client::status(&socket_path).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let text = run(&fixture.ctx, "demo").unwrap();
-        // No guest connects in this test, so the supervisor is still
-        // waiting for the channel handshake.
-        assert!(text.contains("already starting"), "{text}");
-        stop::run(&fixture.ctx, "demo").unwrap();
-        handle.join().unwrap().unwrap();
+        let report = run(&fixture.ctx, "demo").unwrap();
+        assert!(report.vm_running);
+        assert!(report.message.contains("already running"), "{report:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn start_waits_for_a_supervisor_that_is_still_starting() {
+        let fixture = fixture_with_sandbox("demo");
+        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        // The live check still sees `starting`; the settle loop then needs
+        // two `running` probes, one before and one after its grace sleep.
+        let server = status_server(
+            &fixture.home.supervisor_socket("demo"),
+            &sandbox,
+            vec![VmState::Starting, VmState::Running, VmState::Running],
+        );
+        let report = run(&fixture.ctx, "demo").unwrap();
+        assert!(report.vm_running);
+        assert!(report.message.contains("started"), "{report:?}");
+        server.join().unwrap();
     }
 
     #[test]

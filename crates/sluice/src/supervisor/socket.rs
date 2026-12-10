@@ -179,6 +179,22 @@ pub fn terminate(pid: u32) {
     }
 }
 
+/// Keeps a console child spawned by the detached supervisor from opening a
+/// blank console window; its output already goes to a log file. The
+/// supervisor itself has no console, so Windows would otherwise create one
+/// for every console child. A no-op elsewhere.
+pub fn hide_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Spawns a detached supervisor for `name`. When the caller used an
 /// explicit single root (`--home`/`$SLUICE_HOME`), it is passed along so
 /// the child resolves the same directories; otherwise the child inherits
@@ -229,6 +245,43 @@ fn spawn_detached_unix(exe: &Path, name: &str, root: Option<&Path>) -> Result<u3
     Ok(child.id())
 }
 
+/// A NUL-terminated UTF-16 copy of `value`, for Win32.
+#[cfg(windows)]
+fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Appends one argument using the MSVCRT/`CommandLineToArgvW` quoting
+/// rules, so a trailing backslash (a `--home` like `C:\dir\`) does not
+/// escape the closing quote.
+#[cfg(windows)]
+fn push_quoted(line: &mut Vec<u16>, value: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt as _;
+    line.push(u16::from(b'"'));
+    let mut backslashes = 0;
+    for unit in value.encode_wide() {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+            line.push(unit);
+        } else if unit == u16::from(b'"') {
+            line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes + 1));
+            line.push(unit);
+            backslashes = 0;
+        } else {
+            backslashes = 0;
+            line.push(unit);
+        }
+    }
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+    line.push(u16::from(b'"'));
+}
+
+#[cfg(windows)]
+fn push_literal(line: &mut Vec<u16>, value: &str) {
+    line.extend(value.encode_utf16());
+}
+
 /// Windows has no stable API on `Command` to disable handle inheritance,
 /// and `Command` always enables it. A detached supervisor spawned with
 /// inheritance holds the caller's pipe open (`sluice start | tee` never
@@ -238,44 +291,12 @@ fn spawn_detached_unix(exe: &Path, name: &str, root: Option<&Path>) -> Result<u3
 #[allow(unsafe_code)] // one CreateProcessW call, argued inline
 fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result<u32> {
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt as _;
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
         STARTUPINFOW,
     };
-
-    fn wide(value: &OsStr) -> Vec<u16> {
-        value.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    /// Appends one argument using the MSVCRT/`CommandLineToArgvW` quoting
-    /// rules, so a trailing backslash (a `--home` like `C:\dir\`) does not
-    /// escape the closing quote.
-    fn push_quoted(line: &mut Vec<u16>, value: &OsStr) {
-        line.push(u16::from(b'"'));
-        let mut backslashes = 0;
-        for unit in value.encode_wide() {
-            if unit == u16::from(b'\\') {
-                backslashes += 1;
-                line.push(unit);
-            } else if unit == u16::from(b'"') {
-                line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes + 1));
-                line.push(unit);
-                backslashes = 0;
-            } else {
-                backslashes = 0;
-                line.push(unit);
-            }
-        }
-        line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
-        line.push(u16::from(b'"'));
-    }
-
-    fn push_literal(line: &mut Vec<u16>, value: &str) {
-        line.extend(value.encode_utf16());
-    }
 
     let application = wide(exe.as_os_str());
     let mut command_line = Vec::new();
@@ -314,6 +335,69 @@ fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result
     if ok == 0 {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("cannot start the supervisor for {name}"));
+    }
+    // SAFETY: both handles are owned by this function and are no longer
+    // needed once the process id has been read.
+    unsafe {
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+    }
+    Ok(process.dwProcessId)
+}
+
+/// Starts `exe` with `args` in a new console window, titled `title`, and
+/// returns its process id. The child inherits this process's environment,
+/// so `SLUICE_HOME` (or a forwarded `--home`) resolves the same sandbox.
+#[cfg(windows)]
+#[allow(unsafe_code)] // one CreateProcessW call, argued inline
+pub fn spawn_console(exe: &Path, args: &[std::ffi::OsString], title: &str) -> Result<u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let application = wide(exe.as_os_str());
+    let mut command_line = Vec::new();
+    push_quoted(&mut command_line, exe.as_os_str());
+    for arg in args {
+        command_line.push(u16::from(b' '));
+        push_quoted(&mut command_line, arg);
+    }
+    command_line.push(0);
+    let mut title: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: STARTUPINFOW/PROCESS_INFORMATION are plain C structs whose
+    // all-zero state is valid; `cb` is required to be set.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>())
+        .context("STARTUPINFOW is larger than u32")?;
+    startup.lpTitle = title.as_mut_ptr();
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: both wide strings are NUL-terminated and live for the call;
+    // no security attributes or environment block are passed, so the child
+    // inherits the environment; `bInheritHandles` is FALSE. The returned
+    // process/thread handles are closed immediately.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            ptr::null(),
+            ptr::null(),
+            &raw const startup,
+            &raw mut process,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot open a console window");
     }
     // SAFETY: both handles are owned by this function and are no longer
     // needed once the process id has been read.

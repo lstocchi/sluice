@@ -25,6 +25,7 @@ mod test_support;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use crate::cli::{Cli, CliCommand, ImagesCommand};
@@ -33,17 +34,58 @@ use crate::commands::new::NewOptions;
 use crate::context::Context;
 
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    // Read before `run` consumes the command: only the console child
+    // `start` spawns asks for this, and its window would otherwise vanish
+    // with the error still on screen.
+    let hold_on_error = matches!(
+        &cli.command,
+        CliCommand::Attach {
+            hold_on_error: true,
+            ..
+        }
+    );
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");
+            if hold_on_error {
+                eprintln!("\npress Enter to close this window");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+/// Starts `name` and, at an interactive terminal, opens its console. A
+/// non-terminal stdin or stdout, or `--no-attach`, keeps the old
+/// start-only behaviour: a redirected stream must not receive the agent's
+/// terminal output.
+fn start_and_attach(ctx: &Context, name: &str, no_attach: bool) -> Result<()> {
+    let report = commands::start::run(ctx, name)?;
+    print!("{}", report.message);
+    if report.vm_running
+        && !no_attach
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        // Flush the "started" line before the console takes over stdout.
+        std::io::stdout().flush()?;
+        match commands::start::open_console(ctx, name) {
+            Ok(()) => {
+                #[cfg(windows)]
+                println!("console opened in a new window");
+            }
+            Err(error) => eprintln!(
+                "warning: sandbox '{name}' is running but its console could not open: {error:#}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<()> {
     let ctx = Context::load(cli.home)?;
     match cli.command {
         CliCommand::New {
@@ -82,9 +124,9 @@ fn run() -> Result<()> {
             let report = commands::rm::run(&ctx, &name, discard_unsnapshotted)?;
             println!("{report}");
         }
-        CliCommand::Start { name } => print!("{}", commands::start::run(&ctx, &name)?),
+        CliCommand::Start { name, no_attach } => start_and_attach(&ctx, &name, no_attach)?,
         CliCommand::Stop { name } => print!("{}", commands::stop::run(&ctx, &name)?),
-        CliCommand::Attach { name } => commands::attach::run(&ctx, &name)?,
+        CliCommand::Attach { name, .. } => commands::attach::run(&ctx, &name)?,
         CliCommand::Snapshot {
             name,
             allow_unstable,

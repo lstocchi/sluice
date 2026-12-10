@@ -149,13 +149,17 @@ impl RecoveryBoot for ExternalRecoveryBoot {
         if let Some(root) = home.root_override() {
             command.arg("--home").arg(root);
         }
-        let mut child = command
+        command
             .arg("__vmm")
             .arg(&sandbox.name)
             .arg("--recover")
             .stdin(Stdio::null())
             .stdout(log.try_clone().context("cannot clone the recovery log")?)
-            .stderr(log)
+            .stderr(log);
+        // A detached caller has no console; Windows would otherwise create
+        // a blank one for this console application.
+        super::socket::hide_console_window(&mut command);
+        let mut child = command
             .spawn()
             .with_context(|| format!("cannot start the recovery boot of '{}'", sandbox.name))?;
         // Polled on this thread rather than awaited on a helper thread:
@@ -253,11 +257,16 @@ impl VmmRunner for ExternalVmm {
             .append(true)
             .open(home.vmm_log(name))
             .context("cannot open the VMM log")?;
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .args(&args)
             .stdin(Stdio::null())
             .stdout(log.try_clone().context("cannot clone the VMM log")?)
-            .stderr(log)
+            .stderr(log);
+        // The supervisor is detached, so Windows would otherwise create a
+        // blank console window for the VMM child. Its output is in vmm.log.
+        super::socket::hide_console_window(&mut command);
+        let mut child = command
             .spawn()
             .with_context(|| format!("cannot start the VMM child {}", program.display()))?;
         let pid = child.id();
