@@ -7,6 +7,7 @@
 //! gvproxy behind.
 
 use anyhow::{Context as _, Result, bail};
+use sluice_proto::attach::Server as AttachServer;
 use sluice_proto::rpc::{Request, Response, SnapshotRequest};
 use sluice_proto::{
     AgentState, LogStream, MappingView, SandboxStatus, VmState, read_frame, write_frame,
@@ -14,9 +15,9 @@ use sluice_proto::{
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::egress::Policy;
@@ -111,6 +112,20 @@ struct Session<'a> {
     lease_counter: Arc<AtomicU64>,
     /// The snapshot in flight, if any.
     snapshot: Option<Job>,
+    /// The interactive client, if one is attached.
+    attach: Option<AttachSink>,
+}
+
+/// One attached `sluice attach` client. `finished` is set by the attach
+/// thread when the connection ends, so the event loop can accept a new
+/// client even when no console output follows.
+struct AttachSink {
+    output: SyncSender<AttachServer>,
+    /// The terminal frame (`Exit`/`Error`), kept outside the bounded queue
+    /// so a saturated queue can never swallow it. Set before `output` is
+    /// dropped, so the attach thread finds it after draining the queue.
+    ending: Arc<OnceLock<AttachServer>>,
+    finished: Arc<AtomicBool>,
 }
 
 /// The agent and console logs the guest writes to.
@@ -234,6 +249,7 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         work_image: home.work_image(&name),
         lease_counter: Arc::new(AtomicU64::new(1)),
         snapshot: None,
+        attach: None,
     };
     // The VM stays `starting` until the guest completes the handshake.
 
@@ -332,11 +348,22 @@ fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> 
                 Err(error) => return Err(error).context("cannot accept a supervisor connection"),
             }
         }
+        // An attach client that went away must free the slot even when no
+        // console output follows its disconnect.
+        session.reap_attach();
         // Drain first, so a channel that just closed frees the slot a
         // rebooted guest connects to.
         session.drain_guest_events();
         session.accept_guest();
-        let event = session.exits.recv_timeout(Duration::from_millis(50));
+        // While a terminal is attached, poll faster so the agent's output
+        // (including the echo of typed characters) is not visibly delayed;
+        // input itself bypasses this loop.
+        let tick = if session.attach.is_some() {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(50)
+        };
+        let event = session.exits.recv_timeout(tick);
         match event {
             Ok(code) => session.on_vmm_exit(code),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -388,6 +415,132 @@ impl Session<'_> {
             }
             Request::EgressAdd { domain } => Some((self.egress_add(&domain), false)),
             Request::EgressRemove { domain } => Some((self.egress_remove(&domain), false)),
+            Request::Attach { cols, rows } => self.start_attach(stream, cols, rows),
+        }
+    }
+
+    /// Starts one attach session. Like a snapshot, the session owns a clone
+    /// of the request connection and writes its own replies, so the event
+    /// loop keeps routing guest events and console output while a user is
+    /// typing.
+    fn start_attach(
+        &mut self,
+        stream: &mut UnixStream,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(Response, bool)> {
+        // The protocol promises non-zero dimensions (`AgentResize` reaches a
+        // TUI that divides by the columns); enforce it here rather than
+        // trusting whoever connected to the socket.
+        if cols == 0 || rows == 0 {
+            return Some((
+                Response::error(format!(
+                    "the attach terminal size must be non-zero (got {cols}x{rows})"
+                )),
+                false,
+            ));
+        }
+        if self.state.vm != VmState::Running {
+            return Some((
+                Response::error(format!(
+                    "sandbox '{}' is {}; start it before attaching",
+                    self.sandbox.name, self.state.vm
+                )),
+                false,
+            ));
+        }
+        // `NotStarted` is allowed: the guest already received `StartAgent`
+        // before the handshake was reported complete, and the channel
+        // preserves order, so terminal input is handled after the PTY
+        // exists. Only an agent that has already exited cannot be attached
+        // to.
+        if matches!(
+            self.state.agent,
+            AgentState::Exited { .. } | AgentState::Unknown
+        ) {
+            return Some((
+                Response::error(format!(
+                    "the agent of '{}' is {}; run `sluice stop {}` and `sluice start {}` \
+                     to launch it again",
+                    self.sandbox.name,
+                    self.state.agent.label(),
+                    self.sandbox.name,
+                    self.sandbox.name
+                )),
+                false,
+            ));
+        }
+        if self.attach.is_some() {
+            return Some((
+                Response::error("another client is already attached to this sandbox"),
+                false,
+            ));
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Some((Response::error("the guest channel is not connected"), false));
+        };
+        let control = active.control();
+        let stream = match stream.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Some((
+                    Response::error(format!("cannot keep the attach connection open: {error}")),
+                    false,
+                ));
+            }
+        };
+        // The accepted CLI socket carries the supervisor's 5 s request
+        // read timeout. An attached terminal may sit idle for minutes
+        // between keystrokes, so clear it before the session's reader
+        // blocks on input. The option is shared by the duplicated handle.
+        if let Err(error) = stream.set_read_timeout(None) {
+            return Some((
+                Response::error(format!("cannot clear the attach read timeout: {error}")),
+                false,
+            ));
+        }
+        // Bounded: a client that stops reading loses terminal output rather
+        // than blocking the supervisor's event loop.
+        let (output, receiver) = mpsc::sync_channel(256);
+        let ending = Arc::new(OnceLock::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        self.attach = Some(AttachSink {
+            output,
+            ending: Arc::clone(&ending),
+            finished: Arc::clone(&finished),
+        });
+        super::attach::spawn(stream, control, receiver, ending, finished, cols, rows);
+        // The attach thread writes the reply and the console frames.
+        None
+    }
+
+    /// Frees the attach slot once its thread reports the client is gone.
+    fn reap_attach(&mut self) {
+        if self
+            .attach
+            .as_ref()
+            .is_some_and(|sink| sink.finished.load(Ordering::Acquire))
+        {
+            self.attach = None;
+        }
+    }
+
+    /// Queues one console message for the attached client, if any.
+    fn try_attach_output(&self, message: AttachServer) {
+        if let Some(sink) = &self.attach {
+            let _ = sink.output.try_send(message);
+        }
+    }
+
+    /// Ends the attached session with a final message. The message is kept
+    /// outside the bounded output queue, so a saturated queue delays it but
+    /// can never drop it.
+    fn end_attach(&mut self, message: AttachServer) {
+        if let Some(sink) = self.attach.take() {
+            // Set the final frame before `sink` drops the sender: the attach
+            // thread drains queued output, then reads this and writes it
+            // last.
+            let _ = sink.ending.set(message);
         }
     }
 
@@ -589,12 +742,19 @@ impl Session<'_> {
             }
             GuestEvent::AgentExited { connection, code } if self.current_connection(connection) => {
                 self.state.agent = AgentState::Exited { code };
+                self.end_attach(AttachServer::Exit { code });
             }
             GuestEvent::Log {
                 connection,
                 stream,
                 data,
             } if self.current_connection(connection) => self.logs.write(stream, &data),
+            GuestEvent::Console { connection, data } if self.current_connection(connection) => {
+                // Keep the log workflow: `sluice logs` still shows what the
+                // agent printed, and an attached client sees the same bytes.
+                self.logs.write(LogStream::Stdout, &data);
+                self.try_attach_output(AttachServer::Output { data });
+            }
             GuestEvent::Frozen { connection, lease } => {
                 if let Some(job) = &self.snapshot {
                     job.guest_froze(connection, lease);
@@ -667,6 +827,9 @@ impl Session<'_> {
                 job.channel_lost();
             }
             self.active = None;
+            self.end_attach(AttachServer::Error {
+                message: "the guest channel closed".to_owned(),
+            });
             if self.state.vm == VmState::Running {
                 self.state.agent = AgentState::Unknown;
             }
@@ -700,6 +863,12 @@ impl Session<'_> {
     /// removes the PID file and socket. Idempotent: a second call finds
     /// nothing left to do.
     fn shutdown(&mut self) {
+        // `sluice stop` (or a fatal supervisor error) takes the VM away;
+        // say that, rather than reporting an exit status that was never
+        // observed.
+        self.end_attach(AttachServer::Error {
+            message: "the sandbox was stopped".to_owned(),
+        });
         // A snapshot in flight must not publish once shutdown starts; the
         // guest thaws itself on its power-off path. Wait (briefly) for the
         // driver to release work.img so `sluice stop` replies only after
@@ -764,6 +933,9 @@ impl Session<'_> {
     }
 
     fn on_vmm_exit(&mut self, code: Option<i32>) {
+        self.end_attach(AttachServer::Error {
+            message: "the VM stopped".to_owned(),
+        });
         // The VMM's exit closes every guest connection; their threads
         // report `Closed`, but the state transition happens here.
         if let Some(job) = &self.snapshot {
