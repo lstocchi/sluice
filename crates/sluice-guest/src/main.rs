@@ -26,6 +26,8 @@ mod init;
 #[cfg(target_os = "linux")]
 mod mount;
 #[cfg(target_os = "linux")]
+mod network;
+#[cfg(target_os = "linux")]
 mod session;
 
 use std::process::ExitCode;

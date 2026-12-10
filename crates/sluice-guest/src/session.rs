@@ -18,7 +18,7 @@ use sluice_proto::{AgentState, GuestMode, Message, VmState};
 
 use crate::channel::{Connection, Sender as ChannelSender, VsockStream, WelcomeInfo, handshake};
 use crate::cmdline::GuestConfig;
-use crate::{agent, credentials, freeze, init, mount, paths};
+use crate::{agent, credentials, freeze, init, mount, network, paths};
 
 enum Event {
     Host(Message),
@@ -107,6 +107,10 @@ pub fn run() -> Result<()> {
         work.unmount()?;
         init::power_off();
     }
+
+    // The recover boot attaches no network device, so this runs only for a
+    // real boot, before the agent is started.
+    network::configure().context("cannot configure the guest network")?;
 
     let transport = VsockStream::connect(config.vsock_port).with_context(|| {
         format!(
