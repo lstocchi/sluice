@@ -38,7 +38,10 @@ pub struct WorkDiskSpec {
     pub label: String,
     /// Whether gitignored files are part of the tracked baseline.
     pub include_ignored: bool,
-    /// Host folders and their absolute image targets.
+    /// Host folders with their guest-rooted targets (`/work/...`), as
+    /// stored in the sandbox state. Each builder maps them to its own
+    /// path space: [`Ext4kitCli`] strips the `/work` mount point with
+    /// [`image_target`] before handing a target to ext4kit.
     pub folders: Vec<Folder>,
 }
 
@@ -67,6 +70,27 @@ impl<T: WorkDiskBuilder + ?Sized> WorkDiskBuilder for std::sync::Arc<T> {
 
     fn create(&self, spec: &WorkDiskSpec) -> Result<()> {
         (**self).create(spec)
+    }
+}
+
+/// Maps a [`Folder::target`](crate::state::Folder::target) guest path to the
+/// path ext4kit writes into the work image.
+///
+/// The guest mounts the work image at `/work`, so the image root is that
+/// mount point: a folder targeting `/work/src` lives at `/src` in the
+/// image. Handing ext4kit the guest path unchanged would put it at
+/// `/work/src` inside the image, i.e. `/work/work/src` in the guest, and
+/// the agent's configured working directory would not exist.
+///
+/// A target outside `/work` is returned unchanged. The suffix must start
+/// with `/` for the same reason: `"/workspace"` also begins with `"/work"`,
+/// and stripping blindly would turn it into the relative path `"space"`.
+#[must_use]
+pub fn image_target(guest_target: &str) -> &str {
+    match guest_target.strip_prefix("/work") {
+        Some("") => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => guest_target,
     }
 }
 
@@ -542,7 +566,7 @@ impl WorkDiskBuilder for Ext4kitCli {
         for folder in &spec.folders {
             command
                 .arg("--add")
-                .arg(format!("{}:{}", folder.host, folder.target));
+                .arg(format!("{}:{}", folder.host, image_target(&folder.target)));
         }
         command
             .arg("--track")
@@ -805,6 +829,21 @@ mod tests {
         let builder = Ext4kitCli::new("definitely-not-ext4kit");
         let error = builder.check_available().unwrap_err().to_string();
         assert!(error.contains("SLUICE_EXT4KIT"), "{error}");
+    }
+
+    #[test]
+    fn guest_targets_become_work_image_paths() {
+        // The guest mounts the work image at /work; ext4kit paths are
+        // relative to the image root.
+        assert_eq!(image_target("/work/src"), "/src");
+        assert_eq!(image_target("/work/a/b"), "/a/b");
+        assert_eq!(image_target("/work"), "/");
+        // Not validated targets, but the mapping must not invent a path:
+        // "/workspace" shares the "/work" prefix yet is already the image
+        // path, and stripping it blindly would yield the relative "space".
+        assert_eq!(image_target("/other"), "/other");
+        assert_eq!(image_target("/workspace"), "/workspace");
+        assert_eq!(image_target("/workflow/src"), "/workflow/src");
     }
 
     #[test]
