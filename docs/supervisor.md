@@ -50,10 +50,17 @@ channel (`sluice-proto::rpc`):
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
 | `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
 | `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
+| `Attach { cols, rows }` | `Ok`, then `attach::Server` frames (`Output`, `Exit`, `Error`) on the same connection; the client sends `attach::Client` input/resize/detach frames |
 
 `list` and `inspect` probe with a 300 ms timeout. When no socket answers,
 a live PID means `unknown`; a stale PID file (process gone) reads as
 `stopped`, so a crashed supervisor never blocks `rm`.
+
+`Attach` hands the connection to a dedicated attach thread, like a
+snapshot: it streams the guest PTY's output and forwards typed input, so
+the supervisor's event loop stays free to route guest events and other
+RPCs. Only one client may be attached at a time, and the agent must not
+have exited. The attached output is also written to `logs/agent.log`.
 
 `EgressList`, `EgressAdd` and `EgressRemove` call gvproxy's #687 REST API
 on `gvproxy-services.sock`; runtime entries are validated as plain domain

@@ -21,8 +21,10 @@ guest -> host  Hello { version, sandbox }
 host -> guest  Welcome { version, mode, agent, workdirs, credential_paths }
 ```
 
-Both sides compare `version` with `PROTOCOL_VERSION` (currently 1) and
-refuse a mismatch. The guest also refuses a `Welcome` whose mode differs
+Both sides compare `version` with `PROTOCOL_VERSION` (currently 2) and
+refuse a mismatch. Version 2 moved the agent onto a pseudo-terminal and
+added `Console`, `AgentInput` and `AgentResize`; a version-1 guest image
+must be rebuilt before the new host can boot it. The guest also refuses a `Welcome` whose mode differs
 from its kernel command line, an empty agent command, or a working
 directory that is not one of the mapped `/work` targets. `Error` before
 `Welcome` is a clean refusal with a reason.
@@ -83,12 +85,28 @@ The host timeout is configured shorter than the guest deadline
 config validator), so the host normally thaws first and the watchdog is
 the stall path.
 
+## The agent terminal
+
+The agent runs on a pseudo-terminal (PTY) opened in the guest, not on
+pipes. `setsid` plus `TIOCSCTTY` make the PTY its controlling terminal, so
+`isatty(3)` is true, a TUI draws normally, and Ctrl-C reaches its foreground
+process group. The master side is read in 16 KiB chunks and sent as
+`Console` frames; `AgentInput` writes typed bytes back to the master, and
+`AgentResize` applies `TIOCSWINSZ` (which also sends `SIGWINCH`). The guest
+mounts `devpts` on `/dev/pts` at boot, because `openpty` needs it.
+
+`sluice attach` is the host half: the supervisor forwards the client's
+input and resize frames to the guest and streams `Console` bytes back. The
+same raw bytes — VT/ANSI escape sequences included — are appended to
+`logs/agent.log`, so `sluice logs` still works without a client attached.
+Ctrl-] detaches without disturbing the agent.
+
 ## Agent supervision
 
-The agent runs in its own process group with a cleared environment plus
-`PATH`, `HOME=/root`, `TERM=dumb` and the boot-supplied variables.
-stdout/stderr are pumped in 16 KiB chunks as `Log` frames; the exit code
-arrives as `AgentExited`. As PID 1 the guest reaps every child, including
+The agent runs as a session and process-group leader with a cleared
+environment plus `PATH`, `HOME=/root`, `TERM=xterm-256color` and the
+boot-supplied variables. Terminal output is read in 16 KiB chunks as
+`Console` frames; the exit code arrives as `AgentExited`. As PID 1 the guest reaps every child, including
 orphaned grandchildren reparented to it, so zombies cannot accumulate. On
 `PowerOff` the guest signals the agent's process group with SIGTERM and
 waits up to two seconds for the agent to exit. As PID 1 it then kills and
@@ -109,9 +127,10 @@ The supervisor binds `guest.sock` before the VMM starts, so a guest that
 connects during boot finds it; the listener's backlog holds the
 connection until the event loop accepts it. Accepted connections are
 numbered and served on their own thread: the handshake happens there,
-then a reader thread forwards `Log`, `AgentStarted`, `AgentExited`,
-`Frozen`/`FreezeFailed`, `Thawed`/`ThawFailed` and `Error` frames while a
-writer thread carries `PowerOff`, `Freeze` and `Thaw` back.
+then a reader thread forwards `Log`, `Console`, `AgentStarted`,
+`AgentExited`, `Frozen`/`FreezeFailed`, `Thawed`/`ThawFailed` and `Error`
+frames while a writer thread carries `PowerOff`, `Freeze`, `Thaw`,
+`AgentInput` and `AgentResize` back.
 
 - **Only a completed `Hello` claims the active slot.** A connection stays
   pending while it handshakes, so a local probe that connects and stays
@@ -129,10 +148,12 @@ writer thread carries `PowerOff`, `Freeze` and `Thaw` back.
   flooding agent cannot fill the socket buffer and block its own unmount
   and power-off. `PowerOff` travels through the writer thread, which does
   not depend on event delivery.
-- **`Log` frames are routed by stream.** stdout and stderr go to
-  `logs/agent.log`; a `console` stream goes to `logs/console.log`.
-  libkrun's console device also appends the guest console there, and
-  `O_APPEND` keeps the two writers from interleaving partial writes.
+- **`Console` frames go to `logs/agent.log`** (and to an attached
+  client, if any). The older `Log` frames are still routed by stream:
+  stdout and stderr to `logs/agent.log`, a `console` stream to
+  `logs/console.log`. libkrun's console device also appends the guest
+  console there, and `O_APPEND` keeps the two writers from interleaving
+  partial writes.
 - **The socket is private on Unix.** The sandbox directory is restricted
   to 0700 before `bind`, so the instant between the umask-created inode
   and the 0600 chmod is unreachable by other users. Windows AF_UNIX has

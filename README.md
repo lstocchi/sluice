@@ -24,8 +24,9 @@ secret store, the `new`/`list`/`inspect`/`rm` commands, the image cache,
 with its protocol, the per-sandbox supervisor with
 `start`/`stop`/`logs`, and the snapshot loop with `snapshot`, `diff`, and
 `rm`'s final snapshot and recovery boot. `start` boots the microVM with
-libkrun, the supervisor runs the guest channel that starts the agent and
-streams its output, and `snapshot` freezes the guest, publishes the work
+libkrun, the supervisor runs the guest channel that starts the agent on a
+pseudo-terminal and streams its output, `attach` bridges your terminal to
+that PTY, and `snapshot` freezes the guest, publishes the work
 to `refs/ext4kit/<label>/head` and scans it for injected secrets. `rm`
 snapshots a stopped sandbox one last time (booting it once to replay a
 crashed journal when needed) before deleting it. The running sandbox's
@@ -44,6 +45,7 @@ egress allowlist can be inspected and changed with `sluice egress`.
 | supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
 | libkrun 2.0 VMM child (raw disks, vsock, virtio-net, console) | implemented |
 | guest channel (handshake, credentials, agent start, log streaming) | implemented |
+| interactive console (`attach`, PTY in the guest) | implemented; Ctrl-] detaches |
 | snapshot loop (freeze, ext4kit, thaw, retries, secret scan) and `diff` | implemented; `--watch` is pending |
 
 The architecture and the current boundaries are in
@@ -133,7 +135,9 @@ sluice preflight                          # platform, tools, state
 sluice images pull claude-code            # import into the image cache
 sluice images list
 sluice new demo --agent claude-code --folder C:/src
-sluice start demo                          # boots the VM and starts the agent
+sluice start demo                          # boots the VM and attaches its console
+sluice attach demo                         # reattach after Ctrl-] or closing the terminal
+sluice start --no-attach demo              # boot only (scripts)
 sluice list
 sluice inspect demo
 sluice logs demo --follow
@@ -150,6 +154,23 @@ present in a local Podman or Docker engine is used first, otherwise it is
 fetched anonymously from the OCI registry. An import is written to a
 temporary file and renamed into place: an interrupted pull never leaves a
 half image that `new` would copy.
+
+### Interacting with the agent
+
+`sluice start demo` attaches the console automatically once the VM is
+running. On Windows this opens a separate console window titled
+`sluice: demo`, so the PowerShell that ran `start` returns and stays
+usable; on Unix it attaches in the current terminal. The window runs the
+same bridge as `sluice attach`: raw mode and the agent's pseudo-terminal,
+so a full-screen agent such as Claude Code works normally; the same raw
+terminal output still lands in `logs/agent.log`. Press **Ctrl-]** (or
+close the window) to detach; the detached supervisor keeps the VM and
+agent running, and `sluice attach demo` (also spelled `sluice console
+demo`) reconnects in the current terminal. Only one client can be
+attached at a time. `sluice start --no-attach demo` boots without opening
+a console, and a non-terminal stdin or stdout never opens one, so scripts
+behave as before. An agent that has already exited must be
+relaunched with `sluice stop demo && sluice start demo`.
 
 ## Security model (short version)
 

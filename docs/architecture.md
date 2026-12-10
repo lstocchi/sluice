@@ -8,8 +8,8 @@ entry points live in the `sluice` binary.
 
 ```
 sluice CLI ──unix socket──▶ supervisor (one per sandbox)
-                              ├── gvproxy child (user-mode NAT + #687 filter)
-                              ├── guest channel ──▶ sluice-guest (PID 1 in guest)
+   │                          ├── gvproxy child (user-mode NAT + #687 filter)
+   └── attach (PTY) ─────────┤── guest channel ──▶ sluice-guest (PID 1 in guest)
                               └── VMM child (libkrun; its run() never returns)
 ```
 
@@ -40,9 +40,10 @@ which libkrun bridges to the unix socket the supervisor listens on.
 | `repo` | git repository discovery, `refs/ext4kit/<label>` listing and the review diff |
 | `ext4kit` | the `WorkDiskBuilder`, `ImagePuller` and `Snapshotter` boundaries over ext4kit; test fakes |
 | `secret_scan` | the per-snapshot scan of published blobs for injected secrets |
-| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the snapshot loop and the VMM child |
+| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the attach session, the snapshot loop and the VMM child |
+| `terminal` | raw console mode and window size for `sluice attach` (Unix and Windows) |
 | `context` | assembles the real dependencies once per CLI invocation |
-| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `snapshot`, `diff`, `logs`, `images list/pull`, `preflight` |
+| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `attach`, `snapshot`, `diff`, `logs`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
 | `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, recover boot |
 
@@ -94,6 +95,12 @@ snapshot is then retried. The VMM child skips its vsock and virtio-net
 devices in that mode, so the boot needs no gvproxy or supervisor. See
 [supervisor.md](supervisor.md).
 
+**The guest configures its own network.** The libkrunfw kernel has no
+IP autoconfiguration and the guest runs no DHCP client, so `sluice-guest`
+assigns gvproxy's fixed virtual network (192.168.127.2/24, gateway and DNS
+192.168.127.1) before the agent starts. That keeps gvproxy the only path
+in or out. See [egress.md](egress.md).
+
 **Egress is generated, not passed through.** Every `egress` entry is
 validated as a DNS name, lower-cased, escaped and anchored; a leading
 `*.` becomes an explicit subdomain expression. The gvproxy configuration
@@ -103,9 +110,10 @@ carries no host-loopback NAT and no gateway virtual IPs. See
 **The guest channel is the only control path.** The guest connects out
 over `AF_VSOCK`, sends `Hello { version, sandbox }`, and validates the
 host's `Welcome` (version, mode, agent command, `/work` paths). Agent
-output and freeze events travel back as framed JSON. The protocol and the
-lease state machine are documented in
-[guest-channel.md](guest-channel.md).
+output and freeze events travel back as framed JSON; terminal input and
+resizes travel the other way, and `sluice attach` multiplexes them over
+the supervisor socket. The protocol and the lease state machine are
+documented in [guest-channel.md](guest-channel.md).
 
 **The image cache is per agent and tag.** `images pull` imports through
 ext4kit, which prefers an image already present in a local Podman or
