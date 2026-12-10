@@ -17,6 +17,7 @@ mod secret_scan;
 mod secrets;
 mod state;
 mod supervisor;
+mod terminal;
 mod util;
 
 #[cfg(test)]
@@ -83,6 +84,7 @@ fn run() -> Result<()> {
         }
         CliCommand::Start { name } => print!("{}", commands::start::run(&ctx, &name)?),
         CliCommand::Stop { name } => print!("{}", commands::stop::run(&ctx, &name)?),
+        CliCommand::Attach { name } => commands::attach::run(&ctx, &name)?,
         CliCommand::Snapshot {
             name,
             allow_unstable,

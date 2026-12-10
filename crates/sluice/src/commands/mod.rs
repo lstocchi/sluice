@@ -1,3 +1,4 @@
+pub mod attach;
 pub mod diff;
 pub mod egress;
 pub mod images;

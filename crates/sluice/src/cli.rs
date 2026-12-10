@@ -90,6 +90,15 @@ pub enum CliCommand {
         name: String,
     },
 
+    /// Attach an interactive terminal to the running agent.
+    ///
+    /// Ctrl-] detaches without stopping the agent.
+    #[command(visible_alias = "console")]
+    Attach {
+        /// Sandbox name.
+        name: String,
+    },
+
     /// Freeze the guest, snapshot the work disk and unfreeze.
     Snapshot {
         /// Sandbox name.
@@ -306,6 +315,10 @@ mod tests {
         assert!(matches!(cli.command, CliCommand::Start { ref name } if name == "demo"));
         let cli = Cli::try_parse_from(["sluice", "stop", "demo"]).unwrap();
         assert!(matches!(cli.command, CliCommand::Stop { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "attach", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Attach { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "console", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Attach { ref name } if name == "demo"));
         let cli = Cli::try_parse_from(["sluice", "logs", "demo", "--follow", "--egress"]).unwrap();
         assert!(matches!(
             cli.command,
