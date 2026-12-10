@@ -48,12 +48,19 @@ channel (`sluice-proto::rpc`):
 | `Status` | `Status(SandboxStatus)`: VM state, agent state, mappings |
 | `Stop` | `Ok`; the supervisor stops its children, removes the socket and exits |
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
-| `EgressList` | `Ok` with the active allowlist (or "filtering is off") |
-| `EgressAdd` / `EgressRemove` | `Error`: the #687 REST client lands next |
+| `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
+| `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
 
 `list` and `inspect` probe with a 300 ms timeout. When no socket answers,
 a live PID means `unknown`; a stale PID file (process gone) reads as
 `stopped`, so a crashed supervisor never blocks `rm`.
+
+`EgressList`, `EgressAdd` and `EgressRemove` call gvproxy's #687 REST API
+on `gvproxy-services.sock`; runtime entries are validated as plain domain
+names before they reach gvproxy. The same API is probed once before the
+VMM starts when the agent has an active policy, so a gvproxy without the
+filter stops the boot instead of leaving the agent unfiltered. See
+[egress.md](egress.md).
 
 ## Lifecycle and exit codes
 
@@ -180,8 +187,10 @@ of the recovery boot. It is deleted with the sandbox on a successful
   tracking sidecar. That read goes away when ext4kit's library returns
   `fs_uuid`; `Ext4kitSnapshotter` also opens the image and its sidecar
   for its UUID pre-check, but only to classify a mismatch.
-- **Runtime egress changes are refused with a clear error** until the
-  #687 REST/SSE client is added. The startup allowlist is enforced by the
-  generated gvproxy configuration.
+- **Runtime egress entries do not survive a restart.** gvproxy holds
+  them until the sandbox stops; the agent's `egress` list is what `start`
+  applies again. `egress add`/`rm` also require a live VM (`starting` or
+  `running`) and are refused after a power-off or crash, while `egress
+  ls` still answers.
 - **PID reuse** is not fully guarded: liveness is checked, but the
   stored process start time is not compared yet.

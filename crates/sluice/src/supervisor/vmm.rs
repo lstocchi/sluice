@@ -656,7 +656,7 @@ impl VmmRunner for FakeVmm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::fixture_with_sandbox;
+    use crate::test_support::{fixture_with_sandbox, retry_until_ok};
 
     #[test]
     fn the_exit_code_table_matches_d7() {
@@ -684,9 +684,14 @@ mod tests {
         assert!(error.contains("another VMM"), "{error}");
 
         // The lock is released with the process's handle, so the next boot
-        // finds it free without any cleanup step.
+        // finds it free without any cleanup step. A test running in
+        // parallel may have forked with the descriptor inherited, keeping
+        // the lock held until that child execs, so retry the release (see
+        // `retry_until_ok`).
         drop(first);
-        exclusive_vmm_lock(&fixture.home, &sandbox).unwrap();
+        retry_until_ok("the next boot after the lock is released", || {
+            exclusive_vmm_lock(&fixture.home, &sandbox)
+        });
     }
 
     #[test]

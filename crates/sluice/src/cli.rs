@@ -136,6 +136,12 @@ pub enum CliCommand {
         egress: bool,
     },
 
+    /// Change or show the running sandbox's egress allowlist.
+    Egress {
+        #[command(subcommand)]
+        command: EgressCommand,
+    },
+
     /// Manage the cached root disks used by `new`.
     Images {
         #[command(subcommand)]
@@ -182,6 +188,36 @@ pub enum ImagesCommand {
         /// Re-import an image that is already cached.
         #[arg(long)]
         force: bool,
+    },
+}
+
+/// Runtime changes to the running sandbox's filter (#687 REST API).
+#[derive(Debug, Subcommand)]
+pub enum EgressCommand {
+    /// Allow one domain and its subdomains until the sandbox stops.
+    Add {
+        /// Sandbox name.
+        name: String,
+
+        /// Fully qualified domain name (no `*.`).
+        domain: String,
+    },
+
+    /// Remove one runtime domain; config entries cannot be removed.
+    #[command(name = "rm", visible_alias = "remove")]
+    Remove {
+        /// Sandbox name.
+        name: String,
+
+        /// Domain previously added at runtime.
+        domain: String,
+    },
+
+    /// Show the runtime and config allowlists and whether they are enforced.
+    #[command(name = "ls", visible_alias = "list")]
+    List {
+        /// Sandbox name.
+        name: String,
     },
 }
 
@@ -372,6 +408,54 @@ mod tests {
                 path: None
             } if name == "demo"
         ));
+    }
+
+    #[test]
+    fn egress_subcommands_parse() {
+        let cli = Cli::try_parse_from(["sluice", "egress", "add", "demo", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Egress {
+                command: EgressCommand::Add {
+                    ref name,
+                    ref domain
+                }
+            } if name == "demo" && domain == "example.com"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "egress", "rm", "demo", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Egress {
+                command: EgressCommand::Remove {
+                    ref name,
+                    ref domain
+                }
+            } if name == "demo" && domain == "example.com"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "egress", "ls", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Egress {
+                command: EgressCommand::List { ref name }
+            } if name == "demo"
+        ));
+        // The long spellings match `images list` muscle memory.
+        let cli = Cli::try_parse_from(["sluice", "egress", "list", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Egress {
+                command: EgressCommand::List { .. }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["sluice", "egress", "remove", "demo", "example.com"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Egress {
+                command: EgressCommand::Remove { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from(["sluice", "egress", "add", "demo"]).is_err());
     }
 
     #[test]

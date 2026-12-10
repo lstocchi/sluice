@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::egress::Policy;
 use crate::ext4kit::Snapshotter;
+use crate::gvproxy_api::{Allowlist, EgressAdmin};
 use crate::paths::SluiceHome;
 use crate::state::Sandbox;
 
@@ -56,6 +57,8 @@ pub struct RuntimeConfig {
     /// The boot configuration and credentials handed to the guest.
     pub guest: Arc<GuestSetup>,
     pub network: Box<dyn NetworkLauncher>,
+    /// The running filter's REST API; `egress add|rm|ls` go through it.
+    pub egress: Box<dyn EgressAdmin>,
     pub vmm: Box<dyn VmmRunner>,
     /// The ext4kit snapshot boundary.
     pub snapshotter: Box<dyn Snapshotter>,
@@ -79,7 +82,10 @@ impl State {
 struct Session<'a> {
     home: &'a SluiceHome,
     sandbox: &'a Sandbox,
-    policy: &'a Policy,
+    egress: Box<dyn EgressAdmin>,
+    /// The policy was `Disabled` (empty list or `*`), so no filter is
+    /// configured and runtime entries cannot turn one on.
+    policy_disabled: bool,
     vmm: &'a dyn VmmRunner,
     events: Sender<Option<i32>>,
     exits: &'a Receiver<Option<i32>>,
@@ -146,11 +152,13 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         policy,
         guest,
         network,
+        egress,
         vmm,
         snapshotter,
         snapshot_settings,
     } = config;
     let name = sandbox.name.clone();
+    let policy_disabled = policy.is_disabled();
     prepare_logs(&home, &name)?;
 
     let socket_path = home.supervisor_socket(&name);
@@ -205,7 +213,8 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
     let mut session = Session {
         home: &home,
         sandbox: &sandbox,
-        policy: &policy,
+        egress,
+        policy_disabled,
         vmm: vmm.as_ref(),
         events,
         exits: &receiver,
@@ -253,6 +262,32 @@ fn prepare_logs(home: &SluiceHome, name: &str) -> Result<()> {
             .with_context(|| format!("cannot create {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Renders the filter's view for `sluice egress ls`. A filter with
+/// nothing configured and enforcement off is reported as off, because on
+/// a sandbox without an allowlist that is the normal state.
+fn render_allowlist(allowlist: &Allowlist) -> String {
+    if !allowlist.enforced && allowlist.domains.is_empty() && allowlist.config_patterns.is_empty() {
+        return "egress filtering is off".to_owned();
+    }
+    let runtime = join_or_none(allowlist.domain_names().map(str::to_owned));
+    let config = join_or_none(allowlist.config_patterns.iter().cloned());
+    let enforcement = if allowlist.enforced {
+        "enforced"
+    } else {
+        "not enforced"
+    };
+    format!("egress filtering: {enforcement}\n  runtime: {runtime}\n  config:  {config}")
+}
+
+fn join_or_none(values: impl Iterator<Item = String>) -> String {
+    let values: Vec<String> = values.collect();
+    if values.is_empty() {
+        "(none)".to_owned()
+    } else {
+        values.join(", ")
+    }
 }
 
 fn event_loop(listener: &UnixListener, session: &mut Session<'_>) -> Result<()> {
@@ -337,26 +372,84 @@ impl Session<'_> {
             )),
             Request::Snapshot(options) => self.start_snapshot(&options, stream),
             Request::EgressList => {
-                let domains = self
-                    .policy
-                    .patterns()
-                    .iter()
-                    .map(crate::egress::Pattern::source)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let message = if self.policy.is_disabled() {
-                    "egress filtering is off".to_owned()
-                } else {
-                    format!("allowed: {domains}")
+                // With filtering off there is no filter to ask, and a
+                // pre-#687 gvproxy is allowed in that case; the answer is
+                // known without touching the socket.
+                if self.policy_disabled {
+                    return Some((Response::ok("egress filtering is off"), false));
+                }
+                let response = match self.egress.allowlist() {
+                    Ok(allowlist) => Response::ok(render_allowlist(&allowlist)),
+                    Err(error) => {
+                        Response::error(format!("cannot read the egress allowlist: {error:#}"))
+                    }
                 };
-                Some((Response::ok(message), false))
+                Some((response, false))
             }
-            Request::EgressAdd { domain } | Request::EgressRemove { domain } => Some((
-                Response::error(format!(
-                    "runtime egress change for {domain} needs the #687 REST API, which the next change adds"
-                )),
-                false,
-            )),
+            Request::EgressAdd { domain } => Some((self.egress_add(&domain), false)),
+            Request::EgressRemove { domain } => Some((self.egress_remove(&domain), false)),
+        }
+    }
+
+    /// With filtering off, adding a runtime domain would either flip the
+    /// whole sandbox into enforcement (locking out every other name) or
+    /// silently do nothing, depending on the gvproxy build. Neither is
+    /// what `sluice egress add` should do, so it is refused.
+    fn disabled_egress(&self) -> Response {
+        Response::error(format!(
+            "egress filtering is off for sandbox '{}': the agent's `egress` list is empty \
+             or `*`, and a runtime entry cannot turn the filter on; set the list and \
+             restart the sandbox",
+            self.sandbox.name
+        ))
+    }
+
+    /// Runtime entries are ephemeral: they last until the sandbox stops,
+    /// and they only matter while a VM is using the filter. After a
+    /// power-off or a crash the supervisor and its gvproxy are still
+    /// alive, so a mutation would report success without affecting
+    /// anything; refuse it instead.
+    fn require_live_vm(&self) -> Option<Response> {
+        if matches!(self.state.vm, VmState::Starting | VmState::Running) {
+            return None;
+        }
+        Some(Response::error(format!(
+            "sandbox '{}' is {}; start it before changing its egress",
+            self.sandbox.name, self.state.vm
+        )))
+    }
+
+    /// Validates a runtime entry before it reaches gvproxy: the REST API
+    /// has no wildcards and no regexes, only plain names.
+    fn egress_add(&self, entry: &str) -> Response {
+        if self.policy_disabled {
+            return self.disabled_egress();
+        }
+        if let Some(response) = self.require_live_vm() {
+            return response;
+        }
+        match crate::egress::runtime_entry(entry) {
+            Ok(domain) => match self.egress.add(&domain) {
+                Ok(()) => Response::ok(format!("allowed {domain} and its subdomains at runtime")),
+                Err(error) => Response::error(format!("cannot allow {domain}: {error:#}")),
+            },
+            Err(error) => Response::error(format!("{error:#}")),
+        }
+    }
+
+    fn egress_remove(&self, entry: &str) -> Response {
+        if self.policy_disabled {
+            return self.disabled_egress();
+        }
+        if let Some(response) = self.require_live_vm() {
+            return response;
+        }
+        match crate::egress::runtime_entry(entry) {
+            Ok(domain) => match self.egress.remove(&domain) {
+                Ok(()) => Response::ok(format!("removed {domain} from the runtime allowlist")),
+                Err(error) => Response::error(format!("cannot remove {domain}: {error:#}")),
+            },
+            Err(error) => Response::error(format!("{error:#}")),
         }
     }
 
@@ -751,6 +844,7 @@ mod tests {
         label: String,
         fake: Arc<FakeVmm>,
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        egress: Arc<crate::gvproxy_api::FakeEgress>,
         /// Every freeze, thaw and power-off the scripted guest received.
         requests: Arc<std::sync::Mutex<Vec<Message>>>,
         handle: JoinHandle<Result<()>>,
@@ -880,7 +974,32 @@ mod tests {
         )
     }
 
+    /// A supervisor whose agent already has an allowlist, so runtime
+    /// egress changes reach the filter API instead of being refused.
+    fn start_enforcing() -> Harness {
+        start_full(
+            Some(
+                crate::egress::Policy::parse(&["api.anthropic.com".to_owned()])
+                    .expect("the test policy is valid"),
+            ),
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Settings {
+                host_timeout: Duration::from_secs(2),
+                guest_deadline: Duration::from_secs(3),
+                retries: 1,
+            },
+        )
+    }
+
     fn start_with(
+        snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        snapshot_settings: Settings,
+    ) -> Harness {
+        start_full(None, snapshotter, snapshot_settings)
+    }
+
+    fn start_full(
+        policy_override: Option<Policy>,
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
         snapshot_settings: Settings,
     ) -> Harness {
@@ -888,7 +1007,8 @@ mod tests {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
         let agent = fixture.ctx.config.agent("test").unwrap();
-        let policy = crate::egress::Policy::parse(&agent.egress).unwrap();
+        let policy =
+            policy_override.unwrap_or_else(|| crate::egress::Policy::parse(&agent.egress).unwrap());
         let guest = Arc::new(
             crate::supervisor::guest::GuestSetup::prepare(
                 &sandbox,
@@ -901,12 +1021,26 @@ mod tests {
         let guest_socket = fixture.home.guest_socket("demo");
         let label = sandbox.label.clone();
         let fake = Arc::new(FakeVmm::new());
+        // The scripted filter mirrors the policy: an allowlist is
+        // enforcing from boot, and no policy leaves the filter off.
+        let egress = Arc::new(if policy.is_disabled() {
+            crate::gvproxy_api::FakeEgress::default()
+        } else {
+            crate::gvproxy_api::FakeEgress::enforcing(
+                policy
+                    .patterns()
+                    .iter()
+                    .map(|pattern| pattern.regex().to_owned())
+                    .collect(),
+            )
+        });
         let config = RuntimeConfig {
             home: fixture.home.clone(),
             sandbox,
             policy,
             guest,
             network: Box::new(Arc::new(NoopLauncher::default())),
+            egress: Box::new(Arc::clone(&egress)),
             vmm: Box::new(fake.clone()),
             snapshotter: Box::new(snapshotter.clone()),
             snapshot_settings,
@@ -920,6 +1054,7 @@ mod tests {
             label,
             fake,
             snapshotter,
+            egress,
             requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             handle,
             _serial: serial,
@@ -1339,28 +1474,137 @@ mod tests {
     }
 
     #[test]
-    fn egress_list_reports_the_policy_and_mutation_is_honest() {
+    fn egress_lists_and_mutates_through_the_filter_api() {
+        let harness = start_enforcing();
+        let guest = harness.guest_connects();
+        let egress =
+            |request| client::call(&harness.socket, &request, Duration::from_secs(1)).unwrap();
+        let list = egress(Request::EgressList);
+        assert!(
+            matches!(&list, Response::Ok { message } if message.contains("egress filtering: enforced")),
+            "{list:?}"
+        );
+
+        let added = egress(Request::EgressAdd {
+            domain: "Example.com".to_owned(),
+        });
+        assert!(
+            matches!(&added, Response::Ok { message } if message.contains("allowed example.com")),
+            "{added:?}"
+        );
+        assert_eq!(harness.egress.added(), ["example.com"]);
+
+        let list = egress(Request::EgressList);
+        assert!(
+            matches!(&list, Response::Ok { message } if message.contains("enforced")
+                && message.contains("runtime: example.com")),
+            "{list:?}"
+        );
+
+        let refused = egress(Request::EgressAdd {
+            domain: "*.example.com".to_owned(),
+        });
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("plain domains")),
+            "{refused:?}"
+        );
+        assert_eq!(harness.egress.added().len(), 1);
+
+        let removed = egress(Request::EgressRemove {
+            domain: "example.com".to_owned(),
+        });
+        assert!(matches!(removed, Response::Ok { .. }), "{removed:?}");
+        assert_eq!(harness.egress.removed(), ["example.com"]);
+
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn runtime_egress_changes_are_refused_when_filtering_is_off() {
         let harness = start();
         let guest = harness.guest_connects();
-        let list = client::call(
-            &harness.socket,
-            &Request::EgressList,
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        assert_eq!(list, Response::ok("egress filtering is off"));
-        let add = client::call(
-            &harness.socket,
-            &Request::EgressAdd {
-                domain: "example.com".to_owned(),
-            },
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        assert!(matches!(add, Response::Error { .. }));
-        let reply = client::stop(&harness.socket).unwrap();
-        assert!(matches!(reply, Response::Ok { .. }));
-        harness.handle.join().unwrap().unwrap();
-        guest.join().unwrap();
+        let egress =
+            |request| client::call(&harness.socket, &request, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            egress(Request::EgressList),
+            Response::ok("egress filtering is off")
+        );
+
+        // Adding a name to an unfiltered sandbox would either lock every
+        // other name out or do nothing, depending on gvproxy; refuse it
+        // and leave the decision to the agent's config.
+        let added = egress(Request::EgressAdd {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&added, Response::Error { message } if message.contains("egress filtering is off")),
+            "{added:?}"
+        );
+        let removed = egress(Request::EgressRemove {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&removed, Response::Error { message } if message.contains("egress filtering is off")),
+            "{removed:?}"
+        );
+        assert_eq!(harness.egress.added(), Vec::<String>::new());
+        assert_eq!(harness.egress.removed(), Vec::<String>::new());
+
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn runtime_egress_changes_are_refused_after_the_vm_stops() {
+        let harness = start_enforcing();
+        let guest = harness.guest_connects();
+        assert!(harness.fake.exit(Some(0)));
+        wait_until(|| status(&harness.socket).vm == VmState::Stopped);
+
+        let egress =
+            |request| client::call(&harness.socket, &request, Duration::from_secs(1)).unwrap();
+        let added = egress(Request::EgressAdd {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&added, Response::Error { message } if message.contains("is stopped")),
+            "{added:?}"
+        );
+        let removed = egress(Request::EgressRemove {
+            domain: "example.com".to_owned(),
+        });
+        assert!(
+            matches!(&removed, Response::Error { message } if message.contains("is stopped")),
+            "{removed:?}"
+        );
+        assert_eq!(harness.egress.added(), Vec::<String>::new());
+        assert_eq!(harness.egress.removed(), Vec::<String>::new());
+        // Listing stays read-only and still answers while gvproxy is up.
+        assert!(matches!(egress(Request::EgressList), Response::Ok { .. }));
+
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn the_allowlist_rendering_separates_runtime_from_config() {
+        let list = crate::gvproxy_api::Allowlist {
+            domains: vec![crate::gvproxy_api::AllowEntry {
+                domain: "api.anthropic.com".to_owned(),
+            }],
+            config_patterns: vec![r"^api\.anthropic\.com$".to_owned()],
+            enforced: true,
+        };
+        let text = render_allowlist(&list);
+        assert!(text.contains("egress filtering: enforced"), "{text}");
+        assert!(text.contains("runtime: api.anthropic.com"), "{text}");
+        assert!(text.contains(r"config:  ^api\.anthropic\.com$"), "{text}");
+
+        let empty = crate::gvproxy_api::Allowlist {
+            domains: Vec::new(),
+            config_patterns: Vec::new(),
+            enforced: true,
+        };
+        let text = render_allowlist(&empty);
+        assert!(text.contains("runtime: (none)"), "{text}");
+        assert!(text.contains("config:  (none)"), "{text}");
     }
 }

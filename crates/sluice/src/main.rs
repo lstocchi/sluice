@@ -9,6 +9,7 @@ mod context;
 mod disk;
 mod egress;
 mod ext4kit;
+mod gvproxy_api;
 mod label;
 mod paths;
 mod repo;
@@ -114,6 +115,9 @@ fn run() -> Result<()> {
             } else {
                 print!("{}", commands::logs::run(&ctx, &name, egress)?);
             }
+        }
+        CliCommand::Egress { command } => {
+            print!("{}", commands::egress::run(&ctx, &command)?);
         }
         CliCommand::Images { command } => match command {
             ImagesCommand::List => print!("{}", commands::images::list(&ctx)?),
