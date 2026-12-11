@@ -156,8 +156,9 @@ impl RecoveryBoot for ExternalRecoveryBoot {
             .stdin(Stdio::null())
             .stdout(log.try_clone().context("cannot clone the recovery log")?)
             .stderr(log);
-        // A detached caller has no console; Windows would otherwise create
-        // a blank one for this console application.
+        // The caller may have no console; Windows would otherwise create
+        // a blank console window for this console application, so give it
+        // a headless one.
         super::socket::hide_console_window(&mut command);
         let mut child = command
             .spawn()
@@ -263,8 +264,8 @@ impl VmmRunner for ExternalVmm {
             .stdin(Stdio::null())
             .stdout(log.try_clone().context("cannot clone the VMM log")?)
             .stderr(log);
-        // The supervisor is detached, so Windows would otherwise create a
-        // blank console window for the VMM child. Its output is in vmm.log.
+        // Give the VMM child its own headless console, so Windows never
+        // creates a window for it. Its output is in vmm.log.
         super::socket::hide_console_window(&mut command);
         let mut child = command
             .spawn()

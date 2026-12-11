@@ -179,6 +179,17 @@ of the recovery boot. It is deleted with the sandbox on a successful
   inheritance on Windows; a supervisor inheriting the caller's pipe makes
   `sluice start | tee` hang forever because the pipe never sees EOF. The
   supervisor redirects its own stdout/stderr to `supervisor.log`.
+- **The supervisor owns a headless console.** It is created with
+  `CREATE_NO_WINDOW`, which attaches a real console with no window. A
+  process with no console makes Windows create a fresh visible console for
+  every console child it spawns; during a snapshot that is a `git` process
+  per repository and, on the clean-filter route, one `git hash-object` per
+  file. Children inherit the headless console instead, so no windows
+  flash. The supervisor's own stdin is redirected to `NUL`, because a
+  read from the hidden console's input would block forever.
+  `CREATE_NEW_CONSOLE` with `SW_HIDE` does not work here: when
+  Windows Terminal is the default terminal, the DefTerm handoff ignores
+  the startup show state (microsoft/terminal#12464).
 - **The VMM child is a plain child process.** The Job Object
   (kill-on-close) from D7 is not wired yet; stopping a supervisor kills
   its children, but a hard kill of the supervisor can orphan them.

@@ -186,8 +186,8 @@ impl NetworkLauncher for GvproxyLauncher {
 }
 
 /// Starts the gvproxy child with its output in `gvproxy.log`. It is spawned
-/// by a detached supervisor, so on Windows it must not get its own console
-/// window.
+/// by the supervisor, so on Windows it gets its own headless console rather
+/// than ever showing a window.
 fn spawn_gvproxy(program: &Path, home: &SluiceHome, name: &str) -> Result<Child> {
     let log = fs::OpenOptions::new()
         .create(true)
@@ -201,8 +201,8 @@ fn spawn_gvproxy(program: &Path, home: &SluiceHome, name: &str) -> Result<Child>
         .stdin(Stdio::null())
         .stdout(log.try_clone().context("cannot clone the gvproxy log")?)
         .stderr(log);
-    // The supervisor is detached, so Windows would otherwise create a
-    // console window for this child.
+    // Give gvproxy its own headless console, so Windows never creates a
+    // window for it.
     super::socket::hide_console_window(&mut command);
     command.spawn().with_context(|| {
         format!(

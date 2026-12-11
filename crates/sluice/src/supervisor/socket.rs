@@ -179,10 +179,11 @@ pub fn terminate(pid: u32) {
     }
 }
 
-/// Keeps a console child spawned by the detached supervisor from opening a
-/// blank console window; its output already goes to a log file. The
-/// supervisor itself has no console, so Windows would otherwise create one
-/// for every console child. A no-op elsewhere.
+/// Gives a console child spawned by the supervisor a headless console, so
+/// Windows never opens a window for it; its output already goes to a log
+/// file. The supervisor itself owns a headless console (see
+/// [`spawn_detached`]), and this keeps the guarantee local to the spawn.
+/// A no-op elsewhere.
 pub fn hide_console_window(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -200,10 +201,13 @@ pub fn hide_console_window(command: &mut std::process::Command) {
 /// the child resolves the same directories; otherwise the child inherits
 /// the environment and discovers the XDG layout itself.
 ///
-/// All three standard streams are null on purpose: passing a file for
-/// stdout on Windows makes the child inherit every inheritable handle,
-/// including the caller's pipe, and then `sluice start | tee` never sees
-/// EOF. The supervisor redirects its own log in [`redirect_stdio`].
+/// The caller's standard streams are never passed on: Unix gives the
+/// child null streams, and Windows creates it with `bInheritHandles =
+/// FALSE` (passing a file for stdout there would make the child inherit
+/// every inheritable handle, and `sluice start | tee` would never see
+/// EOF). On Windows the supervisor owns a headless console of its own,
+/// separate from the caller's. The supervisor redirects its log in
+/// [`redirect_stdio`].
 pub fn spawn_detached(exe: &Path, name: &str, root: Option<&Path>) -> Result<u32> {
     #[cfg(windows)]
     {
@@ -287,6 +291,20 @@ fn push_literal(line: &mut Vec<u16>, value: &str) {
 /// inheritance holds the caller's pipe open (`sluice start | tee` never
 /// sees EOF), so this uses `CreateProcessW` with `bInheritHandles = FALSE`
 /// and passes `--home` instead of an environment variable.
+///
+/// `CREATE_NO_WINDOW` gives the supervisor a headless console rather than
+/// no console at all. A process without a console makes Windows allocate a
+/// new, visible console for every console child it spawns; during a
+/// snapshot that is a `git` process per repository and, on the clean
+/// filter route, one `git hash-object` per file, which the user sees as
+/// console windows flashing. Children of the supervisor inherit this
+/// headless console instead, so no window is ever created.
+///
+/// `CREATE_NEW_CONSOLE` with `STARTF_USESHOWWINDOW`/`SW_HIDE` is not an
+/// alternative: when Windows Terminal is the default terminal, the `DefTerm`
+/// handoff ignores the startup show state and shows the window anyway
+/// (microsoft/terminal#12464). `CREATE_NO_WINDOW` never asks for a window
+/// at all.
 #[cfg(windows)]
 #[allow(unsafe_code)] // one CreateProcessW call, argued inline
 fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result<u32> {
@@ -294,7 +312,7 @@ fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION,
         STARTUPINFOW,
     };
 
@@ -325,7 +343,7 @@ fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result
             ptr::null(),
             ptr::null(),
             0,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             ptr::null(),
             ptr::null(),
             &raw const startup,
@@ -435,15 +453,24 @@ pub fn redirect_stdio(path: &Path) -> Result<()> {
     {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::System::Console::{
-            STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
         };
+        // Under `CREATE_NO_WINDOW` the process has a hidden console, so
+        // stdin is `CONIN$` and a read would block forever waiting for
+        // input that can never arrive. Point it at NUL instead, matching
+        // the NULL stdin `DETACHED_PROCESS` used to give.
+        let nul = fs::File::open(r"\\.\NUL").context("cannot open the NUL device")?;
+        let nul_handle = nul.as_raw_handle().cast();
         let handle = file.as_raw_handle().cast();
-        // SAFETY: the handle stays open because the File is leaked below;
-        // SetStdHandle just records it for the process.
+        // SAFETY: the handles stay open because the Files are leaked below;
+        // SetStdHandle just records them for the process.
         unsafe {
+            SetStdHandle(STD_INPUT_HANDLE, nul_handle);
             SetStdHandle(STD_OUTPUT_HANDLE, handle);
             SetStdHandle(STD_ERROR_HANDLE, handle);
         }
+        // Keep the NUL handle open for the life of the process.
+        std::mem::forget(nul);
     }
     // Keep the handle open for the life of the process.
     std::mem::forget(file);
