@@ -13,10 +13,15 @@ use crate::{AgentState, VmState};
 
 /// The protocol version exchanged in [`Message::Hello`] and
 /// [`Message::Welcome`]. Bump it for any incompatible change.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 runs the agent on a pseudo-terminal and adds
+/// [`Message::Console`], [`Message::AgentInput`] and
+/// [`Message::AgentResize`]; a version-1 guest has no terminal to attach
+/// to, so the handshake refuses the mismatch instead of half-working.
+pub const PROTOCOL_VERSION: u32 = 2;
 
-/// The largest accepted frame. Credential files and log chunks are small;
-/// anything larger is a bug or an attack.
+/// The largest accepted frame. Credential files, log chunks and terminal
+/// chunks are small; anything larger is a bug or an attack.
 pub const MAX_FRAME_LEN: u32 = 8 * 1024 * 1024;
 
 /// Where the guest is in its lifecycle.
@@ -76,10 +81,26 @@ pub enum Message {
     StartAgent,
     /// Guest → host: the agent process exists.
     AgentStarted { pid: u32 },
-    /// Guest → host: the agent exited.
+    /// Guest → host: the agent exited. The code is the numeric exit status,
+    /// or `128 + signal` when a signal killed it; `None` when no status
+    /// could be observed.
     AgentExited { code: Option<i32> },
-    /// Guest → host: a chunk of agent output.
+    /// Guest → host: a chunk of agent output from the pre-PTY pipes.
+    ///
+    /// A version-2 guest never sends it: the agent writes to a
+    /// pseudo-terminal and the guest reports that through
+    /// [`Message::Console`]. The supervisor still parses this frame, and
+    /// its tests still drive the reader with it, so the variant stays until
+    /// those move to `Console`.
     Log { stream: LogStream, data: Vec<u8> },
+    /// Guest → host: bytes read from the agent's terminal. The guest emits
+    /// at most 16 KiB of raw output per frame.
+    Console { data: Vec<u8> },
+    /// Host → guest: bytes typed into the agent's terminal.
+    AgentInput { data: Vec<u8> },
+    /// Host → guest: resize the agent's terminal. Both dimensions are
+    /// non-zero; the CLI substitutes a default when its console reports 0.
+    AgentResize { cols: u16, rows: u16 },
     /// Host → guest: freeze /work. `deadline_ms` is relative to receipt.
     Freeze { lease: u64, deadline_ms: u64 },
     /// Guest → host: /work is frozen under `lease`.
@@ -184,6 +205,16 @@ mod tests {
             Message::Log {
                 stream: LogStream::Stderr,
                 data: b"warning\n".to_vec(),
+            },
+            Message::Console {
+                data: b"hello\n".to_vec(),
+            },
+            Message::AgentInput {
+                data: b"ls\r".to_vec(),
+            },
+            Message::AgentResize {
+                cols: 120,
+                rows: 40,
             },
             Message::Freeze {
                 lease: 7,

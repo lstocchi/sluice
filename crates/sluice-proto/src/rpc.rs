@@ -38,6 +38,18 @@ pub enum Request {
     EgressAdd { domain: String },
     /// Remove one domain from the runtime allowlist.
     EgressRemove { domain: String },
+    /// Attach an interactive terminal to the running agent, passing the
+    /// terminal's size so the agent's PTY can be resized before the first
+    /// output (the guest opens it 80x24).
+    ///
+    /// The supervisor answers with exactly one [`Response`]. On
+    /// [`Response::Ok`] the connection switches to the attach protocol: the
+    /// CLI sends [`crate::attach::Client`] frames and the supervisor sends
+    /// [`crate::attach::Server`] frames until the session ends. On
+    /// [`Response::Error`] — the VM is not running, the agent already
+    /// exited, or another client is already attached — it does not upgrade;
+    /// the supervisor writes the error and closes the connection.
+    Attach { cols: u16, rows: u16 },
 }
 
 /// One reply from the supervisor.
@@ -93,6 +105,10 @@ mod tests {
             },
             Request::EgressRemove {
                 domain: "api.anthropic.com".to_owned(),
+            },
+            Request::Attach {
+                cols: 120,
+                rows: 40,
             },
         ];
         for request in requests {

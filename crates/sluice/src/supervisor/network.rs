@@ -86,24 +86,7 @@ impl NetworkLauncher for GvproxyLauncher {
         super::socket::remove(&paths.qemu_socket)?;
         super::socket::remove(&paths.services_socket)?;
 
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(home.gvproxy_log(name))
-            .context("cannot open the gvproxy log")?;
-        let mut child = Command::new(&self.program)
-            .arg("-config")
-            .arg(home.gvproxy_config(name))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().context("cannot clone the gvproxy log")?)
-            .stderr(log)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "cannot run gvproxy ({}); install a #687 build or set SLUICE_GVPROXY",
-                    self.program.display()
-                )
-            })?;
+        let mut child = spawn_gvproxy(&self.program, home, name)?;
 
         let deadline = Instant::now() + self.startup_timeout;
         // A probe that failed because gvproxy had not reached `listen`
@@ -200,6 +183,33 @@ impl NetworkLauncher for GvproxyLauncher {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Starts the gvproxy child with its output in `gvproxy.log`. It is spawned
+/// by the supervisor, so on Windows it gets its own headless console rather
+/// than ever showing a window.
+fn spawn_gvproxy(program: &Path, home: &SluiceHome, name: &str) -> Result<Child> {
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.gvproxy_log(name))
+        .context("cannot open the gvproxy log")?;
+    let mut command = Command::new(program);
+    command
+        .arg("-config")
+        .arg(home.gvproxy_config(name))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().context("cannot clone the gvproxy log")?)
+        .stderr(log);
+    // Give gvproxy its own headless console, so Windows never creates a
+    // window for it.
+    super::socket::hide_console_window(&mut command);
+    command.spawn().with_context(|| {
+        format!(
+            "cannot run gvproxy ({}); install a #687 build or set SLUICE_GVPROXY",
+            program.display()
+        )
+    })
 }
 
 /// Stops a child whose start failed and removes the sockets it created, so

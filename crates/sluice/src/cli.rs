@@ -78,16 +78,42 @@ pub enum CliCommand {
         discard_unsnapshotted: bool,
     },
 
-    /// Start the sandbox's VM in a detached supervisor.
+    /// Start the sandbox's VM and attach its console.
+    ///
+    /// On Windows the console opens in a new window, so the shell that ran
+    /// `start` stays usable. On other platforms it attaches in the current
+    /// terminal, and `start` returns only when the console is detached.
+    /// The supervisor is detached, so detaching the console (Ctrl-]) or
+    /// closing the window leaves the VM and agent running; `sluice attach`
+    /// reconnects. When stdin or stdout is not a terminal, no console is
+    /// opened.
     Start {
         /// Sandbox name.
         name: String,
+
+        /// Start the VM without opening its console.
+        #[arg(long)]
+        no_attach: bool,
     },
 
     /// Stop the VM, its network and the supervisor.
     Stop {
         /// Sandbox name.
         name: String,
+    },
+
+    /// Attach an interactive terminal to the running agent.
+    ///
+    /// Ctrl-] detaches without stopping the agent.
+    #[command(visible_alias = "console")]
+    Attach {
+        /// Sandbox name.
+        name: String,
+
+        /// Internal: wait for Enter after an error, so the console window
+        /// `start` opened stays readable instead of flashing and closing.
+        #[arg(long, hide = true)]
+        hold_on_error: bool,
     },
 
     /// Freeze the guest, snapshot the work disk and unfreeze.
@@ -303,9 +329,27 @@ mod tests {
     #[test]
     fn lifecycle_verbs_and_hidden_entry_points_parse() {
         let cli = Cli::try_parse_from(["sluice", "start", "demo"]).unwrap();
-        assert!(matches!(cli.command, CliCommand::Start { ref name } if name == "demo"));
+        assert!(matches!(
+            cli.command,
+            CliCommand::Start {
+                ref name,
+                no_attach: false
+            } if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "start", "demo", "--no-attach"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Start {
+                ref name,
+                no_attach: true
+            } if name == "demo"
+        ));
         let cli = Cli::try_parse_from(["sluice", "stop", "demo"]).unwrap();
         assert!(matches!(cli.command, CliCommand::Stop { ref name } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "attach", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Attach { ref name, .. } if name == "demo"));
+        let cli = Cli::try_parse_from(["sluice", "console", "demo"]).unwrap();
+        assert!(matches!(cli.command, CliCommand::Attach { ref name, .. } if name == "demo"));
         let cli = Cli::try_parse_from(["sluice", "logs", "demo", "--follow", "--egress"]).unwrap();
         assert!(matches!(
             cli.command,

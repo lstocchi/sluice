@@ -77,6 +77,16 @@ it starts the VM whenever the policy has entries. A gvproxy that lacks
 the #687 API answers 404, and the supervisor refuses to boot rather than
 run an agent with the filter silently missing.
 
+## The guest network
+
+The guest brings up its virtio-net interface itself. The libkrunfw kernel
+is built without `CONFIG_IP_PNP`, so `ip=dhcp` does nothing, and the guest
+has no init system to run a DHCP client. gvproxy's virtual network is
+fixed, so `sluice-guest` assigns **192.168.127.2/24**, routes through
+**192.168.127.1**, and writes `nameserver 192.168.127.1` to
+`/etc/resolv.conf` before it starts the agent. Those are the values
+gvproxy's DHCP server would hand out.
+
 ## Limits
 
 - **HTTPS on 443 only.** Git over SSH, plain HTTP mirrors and other ports

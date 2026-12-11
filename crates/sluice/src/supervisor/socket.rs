@@ -179,15 +179,35 @@ pub fn terminate(pid: u32) {
     }
 }
 
+/// Gives a console child spawned by the supervisor a headless console, so
+/// Windows never opens a window for it; its output already goes to a log
+/// file. The supervisor itself owns a headless console (see
+/// [`spawn_detached`]), and this keeps the guarantee local to the spawn.
+/// A no-op elsewhere.
+pub fn hide_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Spawns a detached supervisor for `name`. When the caller used an
 /// explicit single root (`--home`/`$SLUICE_HOME`), it is passed along so
 /// the child resolves the same directories; otherwise the child inherits
 /// the environment and discovers the XDG layout itself.
 ///
-/// All three standard streams are null on purpose: passing a file for
-/// stdout on Windows makes the child inherit every inheritable handle,
-/// including the caller's pipe, and then `sluice start | tee` never sees
-/// EOF. The supervisor redirects its own log in [`redirect_stdio`].
+/// The caller's standard streams are never passed on: Unix gives the
+/// child null streams, and Windows creates it with `bInheritHandles =
+/// FALSE` (passing a file for stdout there would make the child inherit
+/// every inheritable handle, and `sluice start | tee` would never see
+/// EOF). On Windows the supervisor owns a headless console of its own,
+/// separate from the caller's. The supervisor redirects its log in
+/// [`redirect_stdio`].
 pub fn spawn_detached(exe: &Path, name: &str, root: Option<&Path>) -> Result<u32> {
     #[cfg(windows)]
     {
@@ -229,53 +249,72 @@ fn spawn_detached_unix(exe: &Path, name: &str, root: Option<&Path>) -> Result<u3
     Ok(child.id())
 }
 
+/// A NUL-terminated UTF-16 copy of `value`, for Win32.
+#[cfg(windows)]
+fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Appends one argument using the MSVCRT/`CommandLineToArgvW` quoting
+/// rules, so a trailing backslash (a `--home` like `C:\dir\`) does not
+/// escape the closing quote.
+#[cfg(windows)]
+fn push_quoted(line: &mut Vec<u16>, value: &std::ffi::OsStr) {
+    use std::os::windows::ffi::OsStrExt as _;
+    line.push(u16::from(b'"'));
+    let mut backslashes = 0;
+    for unit in value.encode_wide() {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+            line.push(unit);
+        } else if unit == u16::from(b'"') {
+            line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes + 1));
+            line.push(unit);
+            backslashes = 0;
+        } else {
+            backslashes = 0;
+            line.push(unit);
+        }
+    }
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+    line.push(u16::from(b'"'));
+}
+
+#[cfg(windows)]
+fn push_literal(line: &mut Vec<u16>, value: &str) {
+    line.extend(value.encode_utf16());
+}
+
 /// Windows has no stable API on `Command` to disable handle inheritance,
 /// and `Command` always enables it. A detached supervisor spawned with
 /// inheritance holds the caller's pipe open (`sluice start | tee` never
 /// sees EOF), so this uses `CreateProcessW` with `bInheritHandles = FALSE`
 /// and passes `--home` instead of an environment variable.
+///
+/// `CREATE_NO_WINDOW` gives the supervisor a headless console rather than
+/// no console at all. A process without a console makes Windows allocate a
+/// new, visible console for every console child it spawns; during a
+/// snapshot that is a `git` process per repository and, on the clean
+/// filter route, one `git hash-object` per file, which the user sees as
+/// console windows flashing. Children of the supervisor inherit this
+/// headless console instead, so no window is ever created.
+///
+/// `CREATE_NEW_CONSOLE` with `STARTF_USESHOWWINDOW`/`SW_HIDE` is not an
+/// alternative: when Windows Terminal is the default terminal, the `DefTerm`
+/// handoff ignores the startup show state and shows the window anyway
+/// (microsoft/terminal#12464). `CREATE_NO_WINDOW` never asks for a window
+/// at all.
 #[cfg(windows)]
 #[allow(unsafe_code)] // one CreateProcessW call, argued inline
 fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result<u32> {
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt as _;
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION,
         STARTUPINFOW,
     };
-
-    fn wide(value: &OsStr) -> Vec<u16> {
-        value.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    /// Appends one argument using the MSVCRT/`CommandLineToArgvW` quoting
-    /// rules, so a trailing backslash (a `--home` like `C:\dir\`) does not
-    /// escape the closing quote.
-    fn push_quoted(line: &mut Vec<u16>, value: &OsStr) {
-        line.push(u16::from(b'"'));
-        let mut backslashes = 0;
-        for unit in value.encode_wide() {
-            if unit == u16::from(b'\\') {
-                backslashes += 1;
-                line.push(unit);
-            } else if unit == u16::from(b'"') {
-                line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes + 1));
-                line.push(unit);
-                backslashes = 0;
-            } else {
-                backslashes = 0;
-                line.push(unit);
-            }
-        }
-        line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
-        line.push(u16::from(b'"'));
-    }
-
-    fn push_literal(line: &mut Vec<u16>, value: &str) {
-        line.extend(value.encode_utf16());
-    }
 
     let application = wide(exe.as_os_str());
     let mut command_line = Vec::new();
@@ -304,7 +343,7 @@ fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result
             ptr::null(),
             ptr::null(),
             0,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             ptr::null(),
             ptr::null(),
             &raw const startup,
@@ -314,6 +353,69 @@ fn spawn_detached_windows(exe: &Path, name: &str, root: Option<&Path>) -> Result
     if ok == 0 {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("cannot start the supervisor for {name}"));
+    }
+    // SAFETY: both handles are owned by this function and are no longer
+    // needed once the process id has been read.
+    unsafe {
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+    }
+    Ok(process.dwProcessId)
+}
+
+/// Starts `exe` with `args` in a new console window, titled `title`, and
+/// returns its process id. The child inherits this process's environment,
+/// so `SLUICE_HOME` (or a forwarded `--home`) resolves the same sandbox.
+#[cfg(windows)]
+#[allow(unsafe_code)] // one CreateProcessW call, argued inline
+pub fn spawn_console(exe: &Path, args: &[std::ffi::OsString], title: &str) -> Result<u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let application = wide(exe.as_os_str());
+    let mut command_line = Vec::new();
+    push_quoted(&mut command_line, exe.as_os_str());
+    for arg in args {
+        command_line.push(u16::from(b' '));
+        push_quoted(&mut command_line, arg);
+    }
+    command_line.push(0);
+    let mut title: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: STARTUPINFOW/PROCESS_INFORMATION are plain C structs whose
+    // all-zero state is valid; `cb` is required to be set.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = u32::try_from(std::mem::size_of::<STARTUPINFOW>())
+        .context("STARTUPINFOW is larger than u32")?;
+    startup.lpTitle = title.as_mut_ptr();
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: both wide strings are NUL-terminated and live for the call;
+    // no security attributes or environment block are passed, so the child
+    // inherits the environment; `bInheritHandles` is FALSE. The returned
+    // process/thread handles are closed immediately.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            ptr::null(),
+            ptr::null(),
+            &raw const startup,
+            &raw mut process,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot open a console window");
     }
     // SAFETY: both handles are owned by this function and are no longer
     // needed once the process id has been read.
@@ -351,15 +453,24 @@ pub fn redirect_stdio(path: &Path) -> Result<()> {
     {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::System::Console::{
-            STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
         };
+        // Under `CREATE_NO_WINDOW` the process has a hidden console, so
+        // stdin is `CONIN$` and a read would block forever waiting for
+        // input that can never arrive. Point it at NUL instead, matching
+        // the NULL stdin `DETACHED_PROCESS` used to give.
+        let nul = fs::File::open(r"\\.\NUL").context("cannot open the NUL device")?;
+        let nul_handle = nul.as_raw_handle().cast();
         let handle = file.as_raw_handle().cast();
-        // SAFETY: the handle stays open because the File is leaked below;
-        // SetStdHandle just records it for the process.
+        // SAFETY: the handles stay open because the Files are leaked below;
+        // SetStdHandle just records them for the process.
         unsafe {
+            SetStdHandle(STD_INPUT_HANDLE, nul_handle);
             SetStdHandle(STD_OUTPUT_HANDLE, handle);
             SetStdHandle(STD_ERROR_HANDLE, handle);
         }
+        // Keep the NUL handle open for the life of the process.
+        std::mem::forget(nul);
     }
     // Keep the handle open for the life of the process.
     std::mem::forget(file);

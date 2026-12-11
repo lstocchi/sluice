@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod attach;
 pub mod channel;
 pub mod rpc;
 

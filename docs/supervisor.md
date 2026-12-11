@@ -50,10 +50,17 @@ channel (`sluice-proto::rpc`):
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
 | `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
 | `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
+| `Attach { cols, rows }` | `Ok`, then `attach::Server` frames (`Output`, `Exit`, `Error`) on the same connection; the client sends `attach::Client` input/resize/detach frames |
 
 `list` and `inspect` probe with a 300 ms timeout. When no socket answers,
 a live PID means `unknown`; a stale PID file (process gone) reads as
 `stopped`, so a crashed supervisor never blocks `rm`.
+
+`Attach` hands the connection to a dedicated attach thread, like a
+snapshot: it streams the guest PTY's output and forwards typed input, so
+the supervisor's event loop stays free to route guest events and other
+RPCs. Only one client may be attached at a time, and the agent must not
+have exited. The attached output is also written to `logs/agent.log`.
 
 `EgressList`, `EgressAdd` and `EgressRemove` call gvproxy's #687 REST API
 on `gvproxy-services.sock`; runtime entries are validated as plain domain
@@ -172,6 +179,17 @@ of the recovery boot. It is deleted with the sandbox on a successful
   inheritance on Windows; a supervisor inheriting the caller's pipe makes
   `sluice start | tee` hang forever because the pipe never sees EOF. The
   supervisor redirects its own stdout/stderr to `supervisor.log`.
+- **The supervisor owns a headless console.** It is created with
+  `CREATE_NO_WINDOW`, which attaches a real console with no window. A
+  process with no console makes Windows create a fresh visible console for
+  every console child it spawns; during a snapshot that is a `git` process
+  per repository and, on the clean-filter route, one `git hash-object` per
+  file. Children inherit the headless console instead, so no windows
+  flash. The supervisor's own stdin is redirected to `NUL`, because a
+  read from the hidden console's input would block forever.
+  `CREATE_NEW_CONSOLE` with `SW_HIDE` does not work here: when
+  Windows Terminal is the default terminal, the DefTerm handoff ignores
+  the startup show state (microsoft/terminal#12464).
 - **The VMM child is a plain child process.** The Job Object
   (kill-on-close) from D7 is not wired yet; stopping a supervisor kills
   its children, but a hard kill of the supervisor can orphan them.

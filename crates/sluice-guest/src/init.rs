@@ -15,6 +15,17 @@ pub fn early_init() -> Result<()> {
     mount_filesystem("proc", Path::new("/proc"), "proc", None, 0)?;
     mount_filesystem("sysfs", Path::new("/sys"), "sysfs", None, 0)?;
     mount_filesystem("devtmpfs", Path::new("/dev"), "devtmpfs", None, 0)?;
+    // The agent runs on a PTY (so `sluice attach` can drive it), and the
+    // slave side of a PTY lives on a devpts instance. Without this mount
+    // openpty fails with ENOENT even though /dev/ptmx exists. As with /run,
+    // nosuid and noexec are VFS mount flags, not devpts options.
+    mount_filesystem(
+        "devpts",
+        Path::new("/dev/pts"),
+        "devpts",
+        Some("mode=0620,ptmxmode=0666"),
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+    )?;
     // Credentials land here, so keep the tmpfs from ever being executable or
     // carrying device nodes (standard PID-1 hygiene). `nosuid`, `nodev` and
     // `noexec` are VFS mount flags, not tmpfs options: passing them as data

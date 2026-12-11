@@ -18,7 +18,7 @@ use sluice_proto::{AgentState, GuestMode, Message, VmState};
 
 use crate::channel::{Connection, Sender as ChannelSender, VsockStream, WelcomeInfo, handshake};
 use crate::cmdline::GuestConfig;
-use crate::{agent, credentials, freeze, init, mount, paths};
+use crate::{agent, credentials, freeze, init, mount, network, paths};
 
 enum Event {
     Host(Message),
@@ -38,7 +38,7 @@ const AGENT_GRACE: Duration = Duration::from_secs(2);
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the reaper sleeps when PID 1 temporarily has no children.
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How long the exit report waits for the agent's output pumps to reach EOF.
+/// How long the exit report waits for the terminal's reader to reach EOF.
 const LOG_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// The agent's process and its last reported state. The pid is only set
@@ -74,6 +74,23 @@ impl AgentTracker {
     fn state(&self) -> AgentState {
         self.state
     }
+
+    /// Forwards typed bytes to the agent's terminal. Ignored once the agent
+    /// has exited, when there is no terminal left to write to.
+    fn write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        match &self.logs {
+            Some(logs) => logs.write(data),
+            None => Ok(()),
+        }
+    }
+
+    /// Applies a new terminal size, which also wakes a TUI with `SIGWINCH`.
+    fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+        match &self.logs {
+            Some(logs) => logs.resize(cols, rows),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Boots the guest and runs until the supervisor powers it off.
@@ -90,6 +107,10 @@ pub fn run() -> Result<()> {
         work.unmount()?;
         init::power_off();
     }
+
+    // The recover boot attaches no network device, so this runs only for a
+    // real boot, before the agent is started.
+    network::configure().context("cannot configure the guest network")?;
 
     let transport = VsockStream::connect(config.vsock_port).with_context(|| {
         format!(
@@ -254,11 +275,24 @@ fn event_loop(
                         continue;
                     }
                     let log_sender = sender.clone();
-                    let (pid, logs) = agent::start(&welcome.agent, move |stream, data| {
-                        let _ = log_sender.send(&Message::Log { stream, data });
+                    let (pid, logs) = agent::start(&welcome.agent, move |data| {
+                        let _ = log_sender.send(&Message::Console { data });
                     })?;
                     agents.running(pid, logs);
                     sender.send(&Message::AgentStarted { pid })?;
+                }
+                Message::AgentInput { data } => {
+                    // Input races the agent's exit and can outrun a busy
+                    // agent; a dropped keystroke is not worth a protocol
+                    // error frame, so keep the complaint in the guest log.
+                    if let Err(error) = agents.write_input(&data) {
+                        eprintln!("sluice-guest: dropped agent input: {error}");
+                    }
+                }
+                Message::AgentResize { cols, rows } => {
+                    if let Err(error) = agents.resize(cols, rows) {
+                        eprintln!("sluice-guest: cannot resize the agent terminal: {error}");
+                    }
                 }
                 Message::PowerOff => return Ok(()),
                 Message::Status { .. } => {
@@ -276,8 +310,9 @@ fn event_loop(
             Event::ChildExited { pid, code } => {
                 if agents.pid() == Some(pid) {
                     // The agent is waitable as soon as it exits, but the
-                    // pumps may still be draining pipe buffers. Let them
-                    // finish so every `Log` frame precedes `AgentExited`.
+                    // reader may still be draining the terminal. Let it
+                    // finish so every `Console` frame precedes
+                    // `AgentExited`.
                     if let Some(mut logs) = agents.take_logs() {
                         logs.drain(LOG_DRAIN_GRACE);
                     }

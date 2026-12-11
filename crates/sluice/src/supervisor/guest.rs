@@ -228,6 +228,11 @@ pub enum GuestEvent {
         stream: LogStream,
         data: Vec<u8>,
     },
+    /// Bytes read from the agent's pseudo-terminal.
+    Console {
+        connection: u64,
+        data: Vec<u8>,
+    },
     /// The guest froze `/work` under `lease`.
     Frozen {
         connection: u64,
@@ -321,6 +326,20 @@ impl GuestControl {
     pub fn thaw(&self, lease: u64) -> bool {
         self.outbox.send(Message::Thaw { lease }).is_ok()
     }
+
+    /// Feeds typed bytes to the agent's terminal. Returns false when the
+    /// channel is closed.
+    pub fn input(&self, data: Vec<u8>) -> bool {
+        self.outbox.send(Message::AgentInput { data }).is_ok()
+    }
+
+    /// Resizes the agent's terminal. Returns false when the channel is
+    /// closed.
+    pub fn resize(&self, cols: u16, rows: u16) -> bool {
+        self.outbox
+            .send(Message::AgentResize { cols, rows })
+            .is_ok()
+    }
 }
 
 /// Serves one accepted connection on a background thread.
@@ -400,6 +419,7 @@ fn run(
                 stream,
                 data,
             },
+            Ok(Some(Message::Console { data })) => GuestEvent::Console { connection, data },
             Ok(Some(Message::AgentStarted { pid })) => GuestEvent::AgentStarted { connection, pid },
             Ok(Some(Message::AgentExited { code })) => GuestEvent::AgentExited { connection, code },
             Ok(Some(Message::Frozen { lease })) => GuestEvent::Frozen { connection, lease },
