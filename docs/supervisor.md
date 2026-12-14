@@ -25,6 +25,7 @@ sandboxes/<name>/
   work.img                 ext4kit-tracked work disk
   work.img.ext4kit-tracked  its tracking sidecar
   vmm.lock                 exclusive lock held by `__vmm` while it has the disks attached
+  sync.bundle              temporary bundle of a running sync (deleted when it ends)
   gvproxy.yaml             generated egress configuration
   gvproxy.sock             qemu-protocol endpoint libkrun connects to
   gvproxy-services.sock    gvproxy REST/SSE endpoint (used by egress)
@@ -48,6 +49,7 @@ channel (`sluice-proto::rpc`):
 | `Status` | `Status(SandboxStatus)`: VM state, agent state, mappings |
 | `Stop` | `Ok`; the supervisor stops its children, removes the socket and exits |
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
+| `Sync { force }` | `Ok` with the per-repository report, or `Error` when the pre-sync snapshot or any repository failed; `force` carries the run past a failed pre-snapshot or a secret-scan hit |
 | `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
 | `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
 | `Attach { cols, rows }` | `Ok`, then `attach::Server` frames (`Output`, `Exit`, `Error`) on the same connection; the client sends `attach::Client` input/resize/detach frames |
@@ -96,7 +98,8 @@ VMM child (and kill it two seconds later).
 
 `sluice snapshot` is an RPC; the supervisor owns the whole freeze loop
 (`supervisor/snapshot.rs`), so a Ctrl-C on the CLI cannot leave `/work`
-frozen. One snapshot runs at a time and a second request is refused.
+frozen. One snapshot runs at a time and a second request is refused; a
+sync also excludes snapshots and the reverse.
 
 1. The supervisor sends `Freeze { lease, deadline_ms }`. The host timeout
    (`freeze_host_timeout_ms`, 30 s by default) is shorter than the guest
@@ -125,6 +128,77 @@ the reply and written to `supervisor.log` without the value.
 `stop`, a VMM exit and a guest channel close clear the lease before
 teardown. The guest thaws itself on its power-off path, and its watchdog
 thaws if the host disappears entirely.
+
+## Syncs
+
+`sluice sync` is an RPC; the supervisor owns the whole flow
+(`supervisor/sync.rs`), because it owns the guest channel and the same
+"one long job at a time" guard. A sync and a snapshot exclude each other:
+while either runs, the other is refused with a message saying so.
+
+1. **Pre-sync snapshot.** The normal freeze/snapshot loop runs, so the
+   agent's work is published to `head` before the chain restarts. Its
+   report is embedded in the sync reply, secret scan included. If it
+   fails, the sync stops with an `Error` unless `--force` was passed.
+2. **Repository selection.** Every distinct `folder.repo` with a folder
+   whose host path is that repository root is a target, with that
+   folder's guest target as the workdir. A repository mapped only by
+   subfolders is skipped with a note.
+3. **Capture.** ext4kit turns each host working tree into a `wip` commit
+   (tree = working tree, parent = host HEAD) through a throwaway index;
+   the host's index, refs and files are untouched. The capture's byte
+   budget is the work image's size, like `create`'s baseline. A
+   `BudgetExceeded` fails only that repository.
+4. **Secret scan.** The blobs `wip` changed are read on the host with
+   `git cat-file` and scanned for the values sluice injected. A hit blocks
+   that repository's sync unless `--force` is set; the value is never
+   printed.
+5. **Bundle.** A temporary `refs/sluice/sync/<label>` ref points at `wip`;
+   `git bundle create` includes the host's new history plus `wip`. The
+   bundle is thin (`^<expected_base^>`) when `expected_base^` is an
+   ancestor of `wip`, and full otherwise (after a branch switch or
+   rebase). The ref is deleted on
+   every path, and the bundle file is written under the sandbox directory
+   and deleted afterwards.
+6. **Guest.** The bundle is streamed in `SyncBegin`/`SyncChunk`/`SyncEnd`
+   frames, one repository at a time, with at most a few chunks queued for
+   the connection's writer, so a large bundle is never held in memory and
+   frames queued behind it (thaws, keystrokes) are not delayed. A reply
+   the guest already sent is checked before every chunk, so a refused
+   request stops the stream at once. The transfer itself gets
+   `sync_timeout_ms` plus the bundle's length at 1 MiB/s; a guest that
+   does not take the bundle in that time fails the repository without
+   `SyncEnd`, so nothing is applied. Once every chunk has been written to
+   the socket (`SyncEnd` is queued right behind them), the supervisor
+   waits up to `sync_timeout_ms` (120 s by default) for `SyncDone` or
+   `SyncFailed`. Attempt ids come from one counter per supervisor, so a
+   late reply to an earlier sync never matches the current one. A
+   `MissingPrerequisite` reply triggers exactly one retry with a full
+   bundle.
+
+   A timeout after the bundle was sent, or a channel that closes then,
+   leaves a guest that may still apply it, so the report says so and
+   tells the user to sync again. After any timeout or a closed channel,
+   the remaining repositories are not attempted. The guest's error text is capped at 4 KiB and stripped of
+   control characters and escape sequences before it reaches the report;
+   no value from a reply is used for a host decision.
+7. **Rebase.** One ext4kit `rebase` call moves each accepted
+   repository's `base` to `wip` (compare-and-swap against the base read
+   before the capture), retires the old `base`/`head` under
+   `previous/<timestamp>/`, and updates the sidecar without opening the
+   image. Repositories that failed or were skipped at any earlier step
+   are not passed in, so their chains stay untouched.
+8. **Report.** Per repository: the synced HEAD (short), the
+   `sluice-sync` branch, how many pending changes were carried, the
+   `previous/` refs, files left out for size, or the sanitized failure
+   reason. Skipped repositories carry their reason. Agent-created
+   untracked files will appear as additions in the next diff; that is
+   expected.
+
+The guest's `/work` reset is forced: if the agent is editing during a
+sync, its changes are overwritten. The pre-sync snapshot is the safety
+net. `stop` during a sync marks the channel lost so the driver stops
+waiting; ref and bundle cleanup still runs on every path.
 
 ## `rm`: the final snapshot and the recovery boot
 

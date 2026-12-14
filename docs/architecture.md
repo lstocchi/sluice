@@ -37,36 +37,36 @@ which libkrun bridges to the unix socket the supervisor listens on.
 | `secrets` | `SecretStore`; DPAPI on Windows, explicit refusal elsewhere |
 | `disk` | hole-preserving root-disk copies (`FSCTL_SET_SPARSE`/seek) |
 | `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
-| `repo` | git repository discovery, `refs/ext4kit/<label>` listing and the review diff |
-| `ext4kit` | the `WorkDiskBuilder`, `ImagePuller` and `Snapshotter` boundaries over ext4kit; test fakes |
-| `secret_scan` | the per-snapshot scan of published blobs for injected secrets |
-| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the attach session, the snapshot loop and the VMM child |
+| `repo` | git repository discovery, `refs/ext4kit/<label>` listing, the review diff and the sync bundle (`Bundler`) |
+| `ext4kit` | the `WorkDiskBuilder`, `ImagePuller`, `Snapshotter`, `WorkingTreeCapture` and `Rebaser` boundaries over ext4kit; test fakes |
+| `secret_scan` | the per-snapshot and per-sync scan of blobs for injected secrets |
+| `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the attach session, the snapshot loop, the sync flow and the VMM child |
 | `terminal` | raw console mode and window size for `sluice attach` (Unix and Windows) |
 | `context` | assembles the real dependencies once per CLI invocation |
-| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `attach`, `snapshot`, `diff`, `logs`, `images list/pull`, `preflight` |
+| `commands/*` | `new`, `list`, `inspect`, `rm`, `start`, `stop`, `attach`, `snapshot`, `sync`, `diff`, `logs`, `egress`, `images list/pull`, `preflight` |
 | `sluice-proto` | `VmState`, `AgentState`, `SandboxStatus`, `MappingView`; the framed `Message` protocol |
-| `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, recover boot |
+| `sluice-guest` | PID 1: early mounts, work-disk discovery, vsock session, agent supervision, freeze lease and watchdog, bundle application (`sync`), recover boot |
 
 ## Boundaries
 
 **ext4kit owns the image and its sidecar.** Sluice never walks either
-itself, but two exceptions open them directly: the VMM child reads
-`image_uuid` from `<work>.ext4kit-tracked` to tell the guest which disk
-to mount, because the CLI does not print the UUID yet; and
-`Ext4kitSnapshotter` opens the image and its sidecar once to classify a
-UUID mismatch with a typed reason before ext4kit opens the image again
-for the walk. When the ext4kit library returns `fs_uuid` from
+itself, with one exception: the VMM child reads `image_uuid` from
+`<work>.ext4kit-tracked` to tell the guest which disk to mount, because
+the CLI does not print the UUID yet. When the ext4kit library returns `fs_uuid` from
 `tracked::create`, `new` records it in `sandbox.toml` and the VMM
 child's sidecar read goes away. Snapshotting goes through the ext4kit
-library (`ext4kit::tracked::snapshot`): the freeze guard has to run in-process
+library (`ext4kit::api::snapshot`): the freeze guard has to run in-process
 between the last image read and the ref update. Creating a work disk and
 importing an OCI image still use a temporary CLI adapter until those
-library entry points land. The `WorkDiskBuilder`, `ImagePuller` and
-`Snapshotter` traits are the seams that switch without touching the
-commands.
+library entry points land. A sync uses `ext4kit::api::capture_working_tree`
+and `ext4kit::api::rebase`; sluice never reimplements their ignore, blob
+limit or line-ending rules. The `WorkDiskBuilder`, `ImagePuller`,
+`Snapshotter`, `WorkingTreeCapture` and `Rebaser` traits are the seams
+that switch without touching the commands.
 
-**git is read directly by sluice**, but only for repository discovery and
-for listing/deleting `refs/ext4kit/<label>` refs. Review is
+**git is read directly by sluice**, but only for repository discovery,
+for listing/deleting `refs/ext4kit/<label>` refs, for the review diff and
+for building a sync's temporary bundle. Review is
 `git diff refs/ext4kit/<label>/base refs/ext4kit/<label>/head`.
 
 **The supervisor owns the children.** `sluice start` spawns a detached
@@ -85,6 +85,13 @@ lease and the guest's last acknowledgement, and thaws on every path; the
 host timeout and the guest watchdog are independent stall paths. The CLI
 never freezes, so a Ctrl-C cannot leave `/work` frozen. See
 [supervisor.md](supervisor.md).
+
+**The supervisor owns every sync of a running guest.** `sluice sync` is
+an RPC, serialized with snapshots. The supervisor runs a pre-sync
+snapshot, captures each repository-root mapping on the host, scans the
+pending blobs, streams a git bundle to the guest, and only then rebases
+the tracking chain. A repository that fails before the guest acknowledges
+never reaches the rebase. See [supervisor.md](supervisor.md).
 
 **`rm` owns the final snapshot and the recovery boot.** The VM is already
 stopped, so there is no guest to freeze: the CLI runs ext4kit with
@@ -165,3 +172,10 @@ Unix build refuses to store rather than falling back to plaintext.
 - **A published snapshot is scanned for injected secrets.** The scan only
   reads git; it compares the new blobs against the values sluice injected
   (literal, base64, URL-encoded) and prints only their labels.
+- **A capture never touches the host's git state.** `capture_working_tree`
+  works on a throwaway copy of the index, so a sync leaves the real index,
+  every ref and the working tree byte-identical.
+- **Host decisions use host values only.** The guest's sync reply is
+  untrusted input for the report; commit ids, refs and the new base all
+  come from the host. A temporary `refs/sluice/sync/<label>` is deleted on
+  every path, and the bundle only ever carries that ref.

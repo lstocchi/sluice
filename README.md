@@ -14,6 +14,8 @@ sluice start demo
 # ... the agent works ...
 sluice snapshot demo
 sluice diff demo
+# ... review and apply the work on the host, committed or not ...
+sluice sync demo
 ```
 
 ## Status
@@ -27,7 +29,9 @@ with its protocol, the per-sandbox supervisor with
 libkrun, the supervisor runs the guest channel that starts the agent on a
 pseudo-terminal and streams its output, `attach` bridges your terminal to
 that PTY, and `snapshot` freezes the guest, publishes the work
-to `refs/ext4kit/<label>/head` and scans it for injected secrets. `rm`
+to `refs/ext4kit/<label>/head` and scans it for injected secrets. `sync`
+puts the host's current branch — uncommitted changes included — back into
+the running guest and restarts the review chain. `rm`
 snapshots a stopped sandbox one last time (booting it once to replay a
 crashed journal when needed) before deleting it. The running sandbox's
 egress allowlist can be inspected and changed with `sluice egress`.
@@ -47,6 +51,7 @@ egress allowlist can be inspected and changed with `sluice egress`.
 | guest channel (handshake, credentials, agent start, log streaming) | implemented |
 | interactive console (`attach`, PTY in the guest) | implemented; Ctrl-] detaches |
 | snapshot loop (freeze, ext4kit, thaw, retries, secret scan) and `diff` | implemented; `--watch` is pending |
+| `sync` (host working tree → running guest, tracking rebase) | implemented for repository-root mappings |
 
 The architecture and the current boundaries are in
 [docs/architecture.md](docs/architecture.md); the guest protocol and the
@@ -60,9 +65,10 @@ lifecycle in [docs/supervisor.md](docs/supervisor.md).
 - [`ext4kit`](https://github.com/redhat-developer/ext4kit), for
   `sluice new` and `sluice images pull`: until the library's create and
   OCI-import entry points are available, both run the binary from `PATH`
-  or `SLUICE_EXT4KIT=/path/to/ext4kit`. `sluice snapshot` links ext4kit
-  as a library, pinned to a git revision (Cargo.lock records the exact
-  commit), because the freeze guard must run in-process.
+  or `SLUICE_EXT4KIT=/path/to/ext4kit`. `sluice snapshot` and `sluice
+  sync` link ext4kit as a library, pinned to a git revision (Cargo.lock
+  records the exact commit), because the freeze guard must run in-process
+  and the capture/rebase operations have no CLI.
 - **libkrun 2.0**, linked as the Rust crate, pinned to a git revision
   (Cargo.lock records the exact commit) until libkrun v2 is published,
   the same way krunai tracks it.
@@ -145,6 +151,7 @@ sluice egress ls demo                      # runtime and config allowlists
 sluice egress add demo registry.npmjs.org  # allow until the sandbox stops
 sluice snapshot demo                       # freeze → ext4kit → thaw
 sluice diff demo                           # git diff base..head
+sluice sync demo                           # host branch (and pending changes) → guest
 sluice stop demo
 sluice rm demo                             # final snapshot, recovery boot if needed
 ```
@@ -172,6 +179,50 @@ a console, and a non-terminal stdin or stdout never opens one, so scripts
 behave as before. An agent that has already exited must be
 relaunched with `sluice stop demo && sluice start demo`.
 
+### Reviewing the work and syncing it back
+
+The review chain is a git history per repository:
+
+```sh
+sluice snapshot demo                 # publish the agent's work to refs/ext4kit/<label>/head
+sluice diff demo                     # git diff base..head
+git -C C:/src cherry-pick <sha>      # or apply the diff by hand
+```
+
+Committing the applied work on the host is optional. Once the host branch
+is the state the agent should continue from, `sluice sync demo`:
+
+1. snapshots the agent's work one last time, so the review just made is
+   complete;
+2. captures the host's working tree — committed and uncommitted changes,
+   deletions and untracked non-ignored files — into a temporary `wip`
+   commit, without touching the host's index, refs or files;
+3. scans those pending blobs for the values sluice injected (a hit blocks
+   that repository unless `--force` is passed);
+4. sends a git bundle to the running guest, which checks out the fixed
+   `sluice-sync` branch at the host's HEAD and restores the captured tree;
+5. moves `refs/ext4kit/<label>/base` to `wip` and retires the old
+   `base`/`head` under `previous/<timestamp>/`.
+
+The VM and the agent session keep running, and the guest needs no network
+or credentials. Files the agent created and gitignored paths stay in
+`/work`, so builds stay incremental. `sluice diff` afterwards shows only
+what the agent does after the sync.
+
+Two consequences are worth knowing:
+
+- **An agent-created untracked file shows up as an addition after a
+  sync.** It is still in the guest, but the new base does not contain it,
+  so the next snapshot publishes it. Delete it in the guest first if it
+  should not be part of the review.
+- **Sync only handles repositories mapped at their root.** A folder whose
+  host path is a subdirectory of its repository is skipped with a note,
+  because `/work/<target>/.git` would not exist.
+
+A stopped sandbox must be started first. Sandboxes created with
+`--include-ignored` are refused: their baseline contains ignored files,
+which a working-tree capture can never reproduce.
+
 ## Security model (short version)
 
 - The agent is untrusted and root in its own VM. Sluice's host-side
@@ -186,6 +237,10 @@ relaunched with `sluice stop demo && sluice start demo`.
   injected, in literal, base64 and URL-encoded forms, and warns before
   you review. The scan bounds detection, not the agent's ability to copy
   a secret: rotate anything it reports.
+- A sync scans the pending changes the same way before sending anything,
+  bundles only the temporary `refs/sluice/sync/<label>` ref (never every
+  ref), and treats every guest reply as untrusted: it is size-capped and
+  stripped of terminal escapes before it reaches the report.
 
 The full model, including the egress filter, will be documented as it is
 built.
