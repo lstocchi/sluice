@@ -1,7 +1,7 @@
 //! The ext4kit boundary.
 //!
 //! ext4kit is imported as a library. Snapshots run through
-//! `ext4kit::tracked::snapshot` behind [`Snapshotter`], because the freeze
+//! `ext4kit::api::snapshot` behind [`Snapshotter`], because the freeze
 //! guard (`before_publish`) has to run in the same process between the last
 //! image read and the ref update. `new` still shells out to `ext4kit create`
 //! through [`Ext4kitCli`], and OCI images are still pulled through
@@ -10,13 +10,11 @@
 //! traits, so the commands do not change when the CLI adapters go away.
 //!
 //! Sluice never reads the image or its sidecar through this boundary; it
-//! only asks for the operation and surfaces the result. The one exception
-//! is the UUID pre-check in [`Ext4kitSnapshotter`], which opens the image
-//! once to classify a mismatch with a typed reason before ext4kit opens
-//! it again for the walk.
+//! only asks for the operation and classifies ext4kit's typed errors and
+//! per-repository failures for the retry policy.
 
 use anyhow::{Context as _, Result, bail};
-use ext4kit::tracked::snapshot::Gate;
+use ext4kit::api::Gate;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -201,8 +199,49 @@ pub enum RepoSnapshotOutcome {
     NoChanges,
     /// Another run moved `head` while this one was building.
     Concurrent,
-    /// The snapshot was refused or failed; the message says why.
-    Failed(String),
+    /// The snapshot was refused or failed.
+    Failed(RepoSnapshotFailure),
+}
+
+/// Why one repository did not publish, reduced to what sluice acts on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoSnapshotFailure {
+    /// ext4kit's description of the failure.
+    pub reason: String,
+    /// The `before_publish` hook refused publication because the freeze
+    /// lease was gone. Taken from ext4kit's typed gates, never from text.
+    pub lease_lost: bool,
+}
+
+impl RepoSnapshotFailure {
+    /// A failure that is not a lost lease, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            lease_lost: false,
+        }
+    }
+}
+
+impl From<&ext4kit::api::RepoFailure> for RepoSnapshotFailure {
+    fn from(failure: &ext4kit::api::RepoFailure) -> Self {
+        let lease_lost = matches!(
+            failure,
+            ext4kit::api::RepoFailure::Refused { gates, .. } if gates.contains(&Gate::BeforePublish)
+        );
+        Self {
+            reason: failure.to_string(),
+            lease_lost,
+        }
+    }
+}
+
+impl std::fmt::Display for RepoSnapshotFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
 }
 
 /// One repository's result, with the notes its build produced.
@@ -305,7 +344,7 @@ pub struct SnapshotSpec {
     pub crash_recovery_ok: bool,
     /// Checked immediately before the compare-and-swap; returning `false`
     /// refuses publication.
-    pub before_publish: Box<dyn Fn() -> bool>,
+    pub before_publish: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The snapshot operation, behind a trait so the supervisor's freeze logic
@@ -322,10 +361,9 @@ impl<T: Snapshotter + ?Sized> Snapshotter for std::sync::Arc<T> {
 
 /// The library-backed snapshotter: the only implementation in production.
 ///
-/// The image is opened once to classify the run-level refusals (UUID,
-/// journal and freeze state) with their real reasons rather than by
-/// matching ext4kit's error text; ext4kit then opens it again for the
-/// walk.
+/// ext4kit owns the run-level checks (sidecar, UUID, freeze state) and
+/// reports them as typed errors, which [`classify_error`] maps for the
+/// retry policy.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ext4kitSnapshotter;
 
@@ -336,75 +374,37 @@ impl Ext4kitSnapshotter {
     }
 }
 
+/// Adapts sluice's plain `before_publish` closure to ext4kit's gate trait.
+struct FreezeGate(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl ext4kit::api::PublishGate for FreezeGate {
+    fn allow(&self) -> bool {
+        (self.0)()
+    }
+}
+
 impl Snapshotter for Ext4kitSnapshotter {
     fn snapshot(&self, spec: SnapshotSpec) -> Result<SnapshotReport, SnapshotFailure> {
-        use ext4kit::ext4::reader::ImageReader;
-        use ext4kit::tracked::sidecar::{self, Sidecar};
-        use ext4kit::tracked::snapshot::{self, RepoOutcome, SnapshotOptions};
-
-        let (reader, state) = ImageReader::open(&spec.image).map_err(|error| {
-            SnapshotFailure::new(
-                SnapshotFailureKind::Reader,
-                format!("cannot read {}: {error:#}", spec.image.display()),
-            )
-        })?;
-        let sidecar = Sidecar::load(&spec.image).map_err(|error| {
-            SnapshotFailure::new(
-                SnapshotFailureKind::Reader,
-                format!(
-                    "cannot read the tracking sidecar of {}: {error:#}",
-                    spec.image.display()
-                ),
-            )
-        })?;
-        let found = sidecar::uuid_hex(&reader.fs_uuid());
-        if found != sidecar.image_uuid && !spec.ignore_uuid {
-            return Err(SnapshotFailure::new(
-                SnapshotFailureKind::UuidMismatch,
-                format!(
-                    "the image UUID {found} does not match the tracking sidecar's {}; \
-                     pass --ignore-uuid to snapshot it anyway",
-                    sidecar.image_uuid
-                ),
-            ));
-        }
-
-        // The same state gates ext4kit applies before its walk. Classifying
-        // them here keeps the typed reason instead of ext4kit's prose.
-        let gates = snapshot::state_gates(&state, spec.crash_recovery_ok);
-        if !gates.is_empty() && !spec.allow_unstable {
-            let kind = match gates.first() {
-                Some(Gate::JournalNotEmpty) => SnapshotFailureKind::JournalNotEmpty,
-                Some(Gate::FreezeLost | Gate::BeforePublish) => SnapshotFailureKind::FreezeLost,
-                Some(Gate::Unstable) | None => SnapshotFailureKind::Unstable,
-            };
-            return Err(SnapshotFailure::new(
-                kind,
-                format!(
-                    "refusing to snapshot {}: {}",
-                    spec.image.display(),
-                    gate_text(&gates)
-                ),
-            ));
-        }
+        use ext4kit::api::snapshot as api_snapshot;
+        use ext4kit::api::{RepoOutcome, SnapshotOptions};
 
         let options = SnapshotOptions {
-            max_blob_bytes: spec.max_blob_bytes,
-            max_total_bytes: spec.max_total_bytes.unwrap_or_else(|| {
-                std::fs::metadata(&spec.image).map_or(u64::MAX, |meta| meta.len())
-            }),
-            unix_time: crate::util::now_unix(),
+            max_blob_bytes: Some(spec.max_blob_bytes),
+            // `None` makes ext4kit use the image's own size, as before.
+            max_total_bytes: spec.max_total_bytes,
+            unix_time: None,
             allow_unstable: spec.allow_unstable,
             ignore_uuid: spec.ignore_uuid,
             crash_recovery_ok: spec.crash_recovery_ok,
-            before_publish: Some(spec.before_publish),
+            before_publish: Some(std::sync::Arc::new(FreezeGate(spec.before_publish))),
+            events: None,
+            report_path: None,
             after_build: None,
-            dry_run: false,
         };
-        let outcome =
-            snapshot::snapshot(&spec.image, &options).map_err(|error| classify_error(&error))?;
+        let outcome = api_snapshot::snapshot(&spec.image, &options)
+            .map_err(|error| classify_error(&error))?;
         Ok(SnapshotReport {
-            label: sidecar.label,
+            label: outcome.label,
             repos: outcome
                 .repos
                 .into_iter()
@@ -414,9 +414,8 @@ impl Snapshotter for Ext4kitSnapshotter {
                         RepoOutcome::Published(sha) => RepoSnapshotOutcome::Published(sha),
                         RepoOutcome::NoChanges => RepoSnapshotOutcome::NoChanges,
                         RepoOutcome::Concurrent => RepoSnapshotOutcome::Concurrent,
-                        RepoOutcome::Failed(reason) => RepoSnapshotOutcome::Failed(reason),
-                        RepoOutcome::Planned(_) => {
-                            RepoSnapshotOutcome::Failed("unexpected dry-run plan".to_owned())
+                        RepoOutcome::Failed(failure) => {
+                            RepoSnapshotOutcome::Failed((&failure).into())
                         }
                     },
                     notes: report.notes,
@@ -428,53 +427,44 @@ impl Snapshotter for Ext4kitSnapshotter {
     }
 }
 
-/// Joins the gate remedies for a refusal message.
-fn gate_text(gates: &[Gate]) -> String {
-    gates
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// Whether `message` carries ext4kit's `Display` text for `gate`.
-///
-/// Matching the gate's own text (rather than a hand-copied fragment) keeps
-/// the retry classification correct if ext4kit rewords a remedy.
-fn mentions_gate(message: &str, gate: Gate) -> bool {
-    message.contains(&gate.to_string())
-}
-
-/// Whether ext4kit refused a repository's publication because the
-/// wrapper's `before_publish` hook said the freeze lease was gone.
-#[must_use]
-pub fn refused_before_publish(reason: &str) -> bool {
-    mentions_gate(reason, Gate::BeforePublish)
-}
-
 /// Classifies a run-level ext4kit error for the retry policy.
 ///
-/// Run-level state and UUID refusals are classified before the call; what
-/// remains is a budget overrun (a typed error), a gate refusal (state or
-/// `before_publish`), or a build or git failure.
-fn classify_error(error: &anyhow::Error) -> SnapshotFailure {
-    let message = format!("{error:#}");
-    if error
-        .downcast_ref::<ext4kit::tracked::commit::BudgetExceeded>()
-        .is_some()
-    {
-        return SnapshotFailure::new(SnapshotFailureKind::BudgetExceeded, message);
-    }
-    let kind = if mentions_gate(&message, Gate::BeforePublish)
-        || mentions_gate(&message, Gate::FreezeLost)
-    {
-        SnapshotFailureKind::FreezeLost
-    } else if mentions_gate(&message, Gate::JournalNotEmpty) {
-        SnapshotFailureKind::JournalNotEmpty
-    } else if mentions_gate(&message, Gate::Unstable) {
-        SnapshotFailureKind::Unstable
-    } else {
-        SnapshotFailureKind::Other
+/// ext4kit reports every run-level refusal as a typed variant: a UUID
+/// mismatch, a state gate (or `before_publish`), a budget overrun, or an
+/// unreadable image or sidecar. Anything else is a build or git failure.
+/// The message is ext4kit's chain plus the advice a person needs to act on
+/// it, which ext4kit keeps out of its display text. The chain already names
+/// the image or sidecar where that matters, and the caller adds the label.
+fn classify_error(error: &ext4kit::api::Error) -> SnapshotFailure {
+    use ext4kit::api::Error as ApiError;
+    let chain = error.chain();
+    let (kind, message) = match error {
+        ApiError::BudgetExceeded(_) => (SnapshotFailureKind::BudgetExceeded, chain),
+        ApiError::UuidMismatch(_) => (
+            SnapshotFailureKind::UuidMismatch,
+            format!("{chain}; pass --ignore-uuid to snapshot it anyway"),
+        ),
+        ApiError::Refused(gate) => {
+            let kind = match gate {
+                Gate::JournalNotEmpty => SnapshotFailureKind::JournalNotEmpty,
+                Gate::FreezeLost | Gate::BeforePublish => SnapshotFailureKind::FreezeLost,
+                Gate::Unstable => SnapshotFailureKind::Unstable,
+            };
+            (kind, format!("{chain}; {}", gate.remedy()))
+        }
+        ApiError::Io { .. }
+        | ApiError::NotFound(_)
+        | ApiError::InvalidInput(_)
+        | ApiError::UnsupportedImage(_)
+        | ApiError::InconsistentImage(_) => (SnapshotFailureKind::Reader, chain),
+        // No `_` arm: a variant ext4kit adds must be classified here.
+        ApiError::NoSpace
+        | ApiError::TrackingRefused(_)
+        | ApiError::RebaseRefused(_)
+        | ApiError::TrackingFailed { .. }
+        | ApiError::GitUnavailable
+        | ApiError::Oci(_)
+        | ApiError::Internal(_) => (SnapshotFailureKind::Other, chain),
     };
     SnapshotFailure::new(kind, message)
 }
@@ -881,41 +871,81 @@ mod tests {
         report.repos[0].outcome = RepoSnapshotOutcome::Concurrent;
         assert!(report.has_concurrent());
 
-        report.repos[0].outcome = RepoSnapshotOutcome::Failed("boom".to_owned());
+        report.repos[0].outcome = RepoSnapshotOutcome::Failed(RepoSnapshotFailure::new("boom"));
         assert!(!report.has_concurrent());
     }
 
     #[test]
     fn run_level_errors_are_classified_for_the_retry_policy() {
-        // ext4kit wraps a fired gate in its own refusal text; the
-        // classifier matches the gate's `Display` string, not prose that
-        // happens to appear alongside it.
-        let refusal = |gate: Gate| anyhow::anyhow!("refusing to snapshot work.img: {gate}");
+        use ext4kit::api::{Error as ApiError, UuidMismatch};
+        // `BudgetExceeded` has no public constructor, so its arm is covered
+        // only by the compiler's exhaustiveness check.
+        let classify = |error: ApiError| classify_error(&error);
+        let refused = ApiError::Refused;
         assert_eq!(
-            classify_error(&refusal(Gate::BeforePublish)).kind,
+            classify(refused(Gate::BeforePublish)).kind,
             SnapshotFailureKind::FreezeLost
         );
         assert_eq!(
-            classify_error(&refusal(Gate::JournalNotEmpty)).kind,
+            classify(refused(Gate::JournalNotEmpty)).kind,
             SnapshotFailureKind::JournalNotEmpty
         );
         assert_eq!(
-            classify_error(&refusal(Gate::FreezeLost)).kind,
+            classify(refused(Gate::FreezeLost)).kind,
             SnapshotFailureKind::FreezeLost
         );
-        assert_eq!(
-            classify_error(&refusal(Gate::Unstable)).kind,
-            SnapshotFailureKind::Unstable
+        let unstable = classify(refused(Gate::Unstable));
+        assert_eq!(unstable.kind, SnapshotFailureKind::Unstable);
+        assert!(
+            unstable.message.contains(Gate::Unstable.remedy()),
+            "{}",
+            unstable.message
         );
+
+        let mismatch = classify(ApiError::UuidMismatch(UuidMismatch {
+            expected: "a".repeat(32),
+            found: "b".repeat(32),
+        }));
+        assert_eq!(mismatch.kind, SnapshotFailureKind::UuidMismatch);
+        assert!(
+            mismatch.message.contains("--ignore-uuid"),
+            "{}",
+            mismatch.message
+        );
+
         assert_eq!(
-            classify_error(&anyhow::anyhow!("fast-import failed")).kind,
+            classify(ApiError::Internal(anyhow::anyhow!("fast-import failed"))).kind,
             SnapshotFailureKind::Other
         );
-        // A bare fragment without the full gate text is not enough.
         assert_eq!(
-            classify_error(&anyhow::anyhow!("before_publish refused publication")).kind,
+            classify(ApiError::GitUnavailable).kind,
             SnapshotFailureKind::Other
         );
+        assert_eq!(
+            classify(ApiError::NotFound("no sidecar".to_owned())).kind,
+            SnapshotFailureKind::Reader
+        );
+        assert_eq!(
+            classify(ApiError::InvalidInput("sidecar has no version".to_owned())).kind,
+            SnapshotFailureKind::Reader
+        );
+    }
+
+    #[test]
+    fn a_lost_lease_is_read_from_the_typed_gates() {
+        use ext4kit::api::RepoFailure;
+        let refused = |gates: Vec<Gate>| {
+            RepoSnapshotFailure::from(&RepoFailure::Refused {
+                gates,
+                changed_paths: Vec::new(),
+            })
+        };
+        assert!(refused(vec![Gate::BeforePublish]).lease_lost);
+        assert!(refused(vec![Gate::Unstable, Gate::BeforePublish]).lease_lost);
+        assert!(!refused(vec![Gate::Unstable]).lease_lost);
+        // Text that happens to carry the gate's wording is not a refusal.
+        let git = RepoSnapshotFailure::from(&RepoFailure::Git(Gate::BeforePublish.to_string()));
+        assert!(!git.lease_lost);
     }
 
     #[test]

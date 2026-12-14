@@ -203,8 +203,7 @@ of the recovery boot. It is deleted with the sandbox on a successful
   transitional `ext4kit create` CLI writes no volume label and does not
   print the filesystem UUID, so the VMM child reads `image_uuid` from the
   tracking sidecar. That read goes away when ext4kit's library returns
-  `fs_uuid`; `Ext4kitSnapshotter` also opens the image and its sidecar
-  for its UUID pre-check, but only to classify a mismatch.
+  `fs_uuid`.
 - **Runtime egress entries do not survive a restart.** gvproxy holds
   them until the sandbox stops; the agent's `egress` list is what `start`
   applies again. `egress add`/`rm` also require a live VM (`starting` or

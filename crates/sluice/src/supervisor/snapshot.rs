@@ -794,7 +794,7 @@ pub(crate) fn report_failure(report: &SnapshotReport) -> Option<SnapshotFailure>
         return None;
     }
     let before_publish = failed.iter().any(|repo| match &repo.outcome {
-        RepoSnapshotOutcome::Failed(reason) => crate::ext4kit::refused_before_publish(reason),
+        RepoSnapshotOutcome::Failed(failure) => failure.lease_lost,
         _ => false,
     });
     let kind = if before_publish {

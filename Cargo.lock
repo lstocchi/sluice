@@ -530,7 +530,7 @@ dependencies = [
 [[package]]
 name = "ext4kit"
 version = "0.1.0"
-source = "git+https://github.com/redhat-developer/ext4kit?rev=d072433009c62d6e65d0fb3e748adab2583050a9#d072433009c62d6e65d0fb3e748adab2583050a9"
+source = "git+https://github.com/redhat-developer/ext4kit?rev=fb6ff413bcfec1041016c5794701857a89bce97c#fb6ff413bcfec1041016c5794701857a89bce97c"
 dependencies = [
  "anyhow",
  "bollard",
@@ -544,6 +544,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "zerocopy",
