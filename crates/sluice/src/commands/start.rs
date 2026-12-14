@@ -187,11 +187,15 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
         egress: Box::new(FilterApi::new(egress_socket)),
         vmm: Box::new(ExternalVmm::from_env()),
         snapshotter: Box::new(crate::ext4kit::Ext4kitSnapshotter::new()),
+        capture: Box::new(crate::ext4kit::Ext4kitCapture::new()),
+        bundler: Box::new(crate::repo::GitBundler::new()),
+        rebaser: Box::new(crate::ext4kit::Ext4kitRebaser::new()),
         snapshot_settings: crate::supervisor::snapshot::Settings {
             host_timeout: Duration::from_millis(ctx.config.defaults.freeze_host_timeout_ms),
             guest_deadline: Duration::from_millis(ctx.config.defaults.freeze_guest_deadline_ms),
             retries: ctx.config.defaults.snapshot_retries,
         },
+        sync_timeout: Duration::from_millis(ctx.config.defaults.sync_timeout_ms),
     })
 }
 

@@ -116,4 +116,5 @@ pub mod network;
 pub mod runtime;
 pub mod snapshot;
 pub mod socket;
+pub mod sync;
 pub mod vmm;

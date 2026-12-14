@@ -361,6 +361,7 @@ mod tests {
             agent_tag: None,
             image: "example.invalid/test:1".to_owned(),
             created_unix: 0,
+            include_ignored: false,
             resources: Resources {
                 cpu: 1,
                 mem_mib: 256,

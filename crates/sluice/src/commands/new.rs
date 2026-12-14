@@ -296,6 +296,7 @@ fn materialize(
         agent_tag: options.agent_tag.clone(),
         image: plan.image.clone(),
         created_unix: now_unix(),
+        include_ignored: options.include_ignored,
         resources: Resources {
             cpu: plan.cpu,
             mem_mib: plan.mem_mib,

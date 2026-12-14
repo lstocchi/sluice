@@ -30,6 +30,11 @@ pub struct Sandbox {
     /// The fully resolved OCI image reference.
     pub image: String,
     pub created_unix: u64,
+    /// Whether the tracked baseline included gitignored files. A sync
+    /// cannot reproduce such a baseline (a working-tree capture never
+    /// contains ignored files), so it is refused for these sandboxes.
+    #[serde(default)]
+    pub include_ignored: bool,
     pub resources: Resources,
     #[serde(default)]
     pub folders: Vec<Folder>,
@@ -305,6 +310,7 @@ mod tests {
             agent_tag: None,
             image: "ghcr.io/x/y:1".to_owned(),
             created_unix: 1,
+            include_ignored: false,
             resources: Resources {
                 cpu: 4,
                 mem_mib: 4096,

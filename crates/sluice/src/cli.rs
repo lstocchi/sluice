@@ -138,6 +138,21 @@ pub enum CliCommand {
         max_total_size: Option<u64>,
     },
 
+    /// Make the running sandbox's /work match the host's current branch,
+    /// including uncommitted changes, and restart the review chain.
+    ///
+    /// The agent session survives the sync. Files the agent created and
+    /// gitignored paths stay in place.
+    Sync {
+        /// Sandbox name.
+        name: String,
+
+        /// Sync even when the pre-sync snapshot fails or a secret scan
+        /// finds one of sluice's injected values in the pending changes.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Show git diff base..head for the sandbox's mapped repositories.
     Diff {
         /// Sandbox name.
@@ -452,6 +467,27 @@ mod tests {
                 path: None
             } if name == "demo"
         ));
+    }
+
+    #[test]
+    fn sync_parses_with_and_without_force() {
+        let cli = Cli::try_parse_from(["sluice", "sync", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Sync {
+                ref name,
+                force: false
+            } if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "sync", "demo", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Sync {
+                ref name,
+                force: true
+            } if name == "demo"
+        ));
+        assert!(Cli::try_parse_from(["sluice", "sync"]).is_err());
     }
 
     #[test]

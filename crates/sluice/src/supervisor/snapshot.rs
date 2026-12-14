@@ -326,40 +326,8 @@ impl ThawWatch {
 /// that through the job's `running` flag.
 pub fn spawn(mut driver: Driver, reply: UnixStream) {
     thread::spawn(move || {
-        // Cleared on every path, including a panic, so the supervisor does
-        // not refuse every later snapshot.
-        struct Running(Arc<AtomicBool>);
-        impl Drop for Running {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _running = Running(Arc::clone(&driver.running));
-        let outcome = run(&mut driver);
-        let mut text = if outcome.success() {
-            render_success(&driver.label, &outcome)
-        } else {
-            render_failure(&driver.label, &outcome)
-        };
-        // Scan even on a failed run: a partial snapshot can still have
-        // published a commit in some repository, and any secret it carries
-        // must reach the error text too.
-        let scan = scan_published(outcome.report.as_ref(), &driver.secrets);
-        let warnings = scan.render();
-        if !warnings.is_empty() {
-            for line in &warnings {
-                eprintln!("sluice supervisor: secret scan: {line}");
-            }
-            text.push('\n');
-            text.push_str(&warnings.join("\n"));
-        }
-        // The image work is over: the worker was joined inside `run`.
-        // Clear the flag before the reply write, which a suspended CLI can
-        // delay, so a concurrent `Stop` never waits on this socket. The
-        // scan above still counts as work: a `Stop` arriving during it must
-        // not tear the supervisor down before the warnings are written.
-        driver.running.store(false, Ordering::SeqCst);
-        let response = if outcome.success() {
+        let (success, text) = execute(&mut driver);
+        let response = if success {
             Response::ok(text)
         } else {
             Response::error(text)
@@ -367,6 +335,49 @@ pub fn spawn(mut driver: Driver, reply: UnixStream) {
         let mut reply = reply;
         let _ = write_frame(&mut reply, &response);
     });
+}
+
+/// Runs a driver and renders its result, secret scan included.
+///
+/// Shared with the sync flow, whose pre-snapshot must produce the same
+/// report without writing a reply of its own. The driver's `running` flag
+/// is cleared before this returns. The bool says whether the snapshot
+/// published every repository.
+pub(crate) fn execute(driver: &mut Driver) -> (bool, String) {
+    // Cleared on every path, including a panic, so the supervisor does
+    // not refuse every later snapshot.
+    struct Running(Arc<AtomicBool>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _running = Running(Arc::clone(&driver.running));
+    let outcome = run(driver);
+    let mut text = if outcome.success() {
+        render_success(&driver.label, &outcome)
+    } else {
+        render_failure(&driver.label, &outcome)
+    };
+    // Scan even on a failed run: a partial snapshot can still have
+    // published a commit in some repository, and any secret it carries
+    // must reach the error text too.
+    let scan = scan_published(outcome.report.as_ref(), &driver.secrets);
+    let warnings = scan.render();
+    if !warnings.is_empty() {
+        for line in &warnings {
+            eprintln!("sluice supervisor: secret scan: {line}");
+        }
+        text.push('\n');
+        text.push_str(&warnings.join("\n"));
+    }
+    // The image work is over: the worker was joined inside `run`. Clear
+    // the flag before the caller writes a reply, which a suspended CLI can
+    // delay, so a concurrent `Stop` never waits on this socket. The scan
+    // above still counts as work: a `Stop` arriving during it must not
+    // tear the supervisor down before the warnings are written.
+    driver.running.store(false, Ordering::SeqCst);
+    (outcome.success(), text)
 }
 
 /// Scans the blobs a run published for the injected secret values.

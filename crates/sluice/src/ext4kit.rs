@@ -381,6 +381,372 @@ impl<T: Snapshotter + ?Sized> Snapshotter for std::sync::Arc<T> {
     }
 }
 
+/// What kind of change one path is, as a sync reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One path a capture changed relative to the host's HEAD.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangedPath {
+    pub path: String,
+    pub kind: ChangeKind,
+    /// The blob the path holds after the capture; `None` for a deletion.
+    pub blob: Option<String>,
+}
+
+/// A host working tree captured into one commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Wip {
+    pub root: String,
+    /// The host's `HEAD`, or `None` in an unborn repository.
+    pub head: Option<String>,
+    /// The capture commit: its tree is the working tree.
+    pub commit: String,
+    /// Whether the tree differs from `HEAD`'s.
+    pub dirty: bool,
+    pub changed: Vec<ChangedPath>,
+    /// Oversized files whose current content was not captured.
+    pub left_out: Vec<(String, u64)>,
+    pub warnings: Vec<String>,
+}
+
+/// One repository's capture, plus the base the caller saw before it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Captured {
+    pub wip: Wip,
+    /// `refs/ext4kit/<label>/base` at capture time; the rebase's
+    /// compare-and-swap checks it.
+    pub expected_base: String,
+}
+
+/// Turns a host working tree into a commit without touching the host's
+/// index, refs or files. A seam like [`Snapshotter`], so the supervisor's
+/// sync flow is tested without git.
+pub trait WorkingTreeCapture: Send + Sync {
+    /// `repo` is a repository root. `max_total_bytes` is the run's budget,
+    /// like `create`'s image size.
+    fn capture(
+        &self,
+        repo: &str,
+        label: &str,
+        max_total_bytes: Option<u64>,
+    ) -> Result<Captured, String>;
+}
+
+impl<T: WorkingTreeCapture + ?Sized> WorkingTreeCapture for std::sync::Arc<T> {
+    fn capture(
+        &self,
+        repo: &str,
+        label: &str,
+        max_total_bytes: Option<u64>,
+    ) -> Result<Captured, String> {
+        (**self).capture(repo, label, max_total_bytes)
+    }
+}
+
+/// One repository's new baseline for a rebase.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebaseTarget {
+    pub root: String,
+    pub new_base: String,
+    pub dirty: bool,
+    /// The base the caller saw; the rebase refuses if it moved.
+    pub expected_base: String,
+}
+
+/// What one repository's rebase did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RebaseOutcome {
+    /// The base moved; the old chain is recoverable under these
+    /// `(ref, sha)` pairs.
+    Rebased {
+        previous: Vec<(String, String)>,
+    },
+    Failed(String),
+}
+
+/// One repository's rebase result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoRebase {
+    pub root: String,
+    pub outcome: RebaseOutcome,
+}
+
+/// Makes each target's `new_base` the label's base and retires the old
+/// chain, without opening the image. A seam like [`Snapshotter`].
+pub trait Rebaser: Send + Sync {
+    fn rebase(
+        &self,
+        image: &std::path::Path,
+        label: &str,
+        targets: &[RebaseTarget],
+    ) -> Result<Vec<RepoRebase>, String>;
+}
+
+impl<T: Rebaser + ?Sized> Rebaser for std::sync::Arc<T> {
+    fn rebase(
+        &self,
+        image: &std::path::Path,
+        label: &str,
+        targets: &[RebaseTarget],
+    ) -> Result<Vec<RepoRebase>, String> {
+        (**self).rebase(image, label, targets)
+    }
+}
+
+/// The library-backed working-tree capture.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4kitCapture;
+
+impl Ext4kitCapture {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl WorkingTreeCapture for Ext4kitCapture {
+    fn capture(
+        &self,
+        repo: &str,
+        label: &str,
+        max_total_bytes: Option<u64>,
+    ) -> Result<Captured, String> {
+        use ext4kit::api::ChangeKind as ApiChangeKind;
+        // Read the base first: a repository this sandbox never tracked
+        // cannot be rebased, and the capture would be wasted work.
+        let expected_base = crate::repo::base_for_label(std::path::Path::new(repo), label)
+            .map_err(|error| format!("{error:#}"))?;
+        let wip = ext4kit::api::capture_working_tree(
+            std::path::Path::new(repo),
+            &ext4kit::api::CaptureOptions {
+                max_blob_bytes: None,
+                max_total_bytes,
+                unix_time: None,
+                events: None,
+            },
+        )
+        .map_err(|error| error.chain())?;
+        Ok(Captured {
+            wip: Wip {
+                root: wip.root,
+                head: wip.head,
+                commit: wip.commit,
+                dirty: wip.dirty,
+                changed: wip
+                    .changed
+                    .into_iter()
+                    .map(|change| ChangedPath {
+                        path: change.path,
+                        kind: match change.kind {
+                            ApiChangeKind::Added => ChangeKind::Added,
+                            ApiChangeKind::Modified => ChangeKind::Modified,
+                            ApiChangeKind::Deleted => ChangeKind::Deleted,
+                        },
+                        blob: change.blob,
+                    })
+                    .collect(),
+                left_out: wip.left_out,
+                warnings: wip.warnings.iter().map(ToString::to_string).collect(),
+            },
+            expected_base,
+        })
+    }
+}
+
+/// The library-backed tracking rebase.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4kitRebaser;
+
+impl Ext4kitRebaser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Rebaser for Ext4kitRebaser {
+    fn rebase(
+        &self,
+        image: &std::path::Path,
+        label: &str,
+        targets: &[RebaseTarget],
+    ) -> Result<Vec<RepoRebase>, String> {
+        use ext4kit::api::{RebaseOptions, RebaseOutcome as ApiOutcome, RebaseTarget as ApiTarget};
+        let options = RebaseOptions {
+            label: label.to_owned(),
+            targets: targets
+                .iter()
+                .map(|target| ApiTarget {
+                    root: target.root.clone(),
+                    new_base: target.new_base.clone(),
+                    dirty: target.dirty,
+                    expected_base: target.expected_base.clone(),
+                })
+                .collect(),
+            unix_time: None,
+            events: None,
+        };
+        let report = ext4kit::api::rebase(image, &options).map_err(|error| error.chain())?;
+        Ok(report
+            .repos
+            .into_iter()
+            .map(|repo| RepoRebase {
+                root: repo.root,
+                outcome: match repo.outcome {
+                    ApiOutcome::Rebased { previous } => RebaseOutcome::Rebased { previous },
+                    ApiOutcome::Failed(failure) => RebaseOutcome::Failed(failure.to_string()),
+                },
+            })
+            .collect())
+    }
+}
+
+/// A capture that answers with canned results, so the supervisor's sync
+/// flow needs no git repository.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeCapture {
+    results: Mutex<std::collections::VecDeque<Result<Captured, String>>>,
+    calls: Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+impl FakeCapture {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answers each call with the next result; the last one repeats.
+    #[must_use]
+    pub fn with_results(results: Vec<Result<Captured, String>>) -> Self {
+        Self {
+            results: Mutex::new(results.into()),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl WorkingTreeCapture for FakeCapture {
+    fn capture(
+        &self,
+        repo: &str,
+        _label: &str,
+        _max_total_bytes: Option<u64>,
+    ) -> Result<Captured, String> {
+        self.calls.lock().unwrap().push(repo.to_owned());
+        let result = {
+            let mut results = self.results.lock().unwrap();
+            if results.len() > 1 {
+                results.pop_front()
+            } else {
+                results.front().cloned()
+            }
+        };
+        result.unwrap_or_else(|| Ok(fake_captured(repo)))
+    }
+}
+
+/// A captured tree for `repo`, with every commit id distinct.
+#[cfg(test)]
+#[must_use]
+pub fn fake_captured(repo: &str) -> Captured {
+    Captured {
+        wip: Wip {
+            root: repo.to_owned(),
+            head: Some("a".repeat(40)),
+            commit: "b".repeat(40),
+            dirty: true,
+            changed: vec![ChangedPath {
+                path: "a.txt".to_owned(),
+                kind: ChangeKind::Modified,
+                blob: Some("d".repeat(40)),
+            }],
+            left_out: Vec::new(),
+            warnings: Vec::new(),
+        },
+        expected_base: "c".repeat(40),
+    }
+}
+
+/// A rebaser that records its targets and answers canned outcomes.
+#[cfg(test)]
+#[derive(Default)]
+pub struct FakeRebaser {
+    result: Mutex<Option<Result<Vec<RepoRebase>, String>>>,
+    calls: Mutex<Vec<(String, Vec<RebaseTarget>)>>,
+}
+
+#[cfg(test)]
+impl FakeRebaser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answers with `result` instead of the default per-target success.
+    #[must_use]
+    pub fn with_result(result: Result<Vec<RepoRebase>, String>) -> Self {
+        Self {
+            result: Mutex::new(Some(result)),
+            ..Self::default()
+        }
+    }
+
+    /// Every call, as `(label, targets)`.
+    #[must_use]
+    pub fn calls(&self) -> Vec<(String, Vec<RebaseTarget>)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl Rebaser for FakeRebaser {
+    fn rebase(
+        &self,
+        _image: &std::path::Path,
+        label: &str,
+        targets: &[RebaseTarget],
+    ) -> Result<Vec<RepoRebase>, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((label.to_owned(), targets.to_vec()));
+        if let Some(result) = self.result.lock().unwrap().clone() {
+            return result;
+        }
+        Ok(targets
+            .iter()
+            .map(|target| RepoRebase {
+                root: target.root.clone(),
+                outcome: RebaseOutcome::Rebased {
+                    previous: vec![
+                        (
+                            format!("refs/ext4kit/{label}/previous/1/base"),
+                            target.expected_base.clone(),
+                        ),
+                        (
+                            format!("refs/ext4kit/{label}/previous/1/head"),
+                            target.new_base.clone(),
+                        ),
+                    ],
+                },
+            })
+            .collect())
+    }
+}
+
 /// The library-backed snapshotter: the only implementation in production.
 ///
 /// ext4kit owns the run-level checks (sidecar, UUID, freeze state) and
@@ -1036,5 +1402,158 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The `git` a test setup or check runs, with signing disabled.
+    fn test_git(repo: &std::path::Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=sluice-test",
+                "-c",
+                "user.email=sluice@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_real_capture_and_rebase_restart_the_chain() {
+        use crate::repo::tests::{commit_file, head_sha, init_repo, set_ref};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(&temp.path().join("repo"));
+        let first = commit_file(&repo, "a.txt", b"one\n");
+        commit_file(&repo, "del.txt", b"gone soon\n");
+        let base = commit_file(&repo, "a.txt", b"two\n");
+        let head = head_sha(&repo);
+        let label = "demo-3f9a1c";
+        set_ref(&repo, &format!("refs/ext4kit/{label}/base"), &base);
+        set_ref(&repo, &format!("refs/ext4kit/{label}/head"), &head);
+        assert_ne!(first, base);
+
+        // The host's pending changes: modify, delete and add.
+        std::fs::write(repo.join("a.txt"), b"host pending\n").unwrap();
+        std::fs::remove_file(repo.join("del.txt")).unwrap();
+        std::fs::write(repo.join("d.txt"), b"new on the host\n").unwrap();
+        let status_before = test_git(&repo, &["status", "--porcelain"]);
+
+        let root = repo.display().to_string();
+        let captured = Ext4kitCapture::new()
+            .capture(&root, label, None)
+            .expect("the capture failed");
+        assert_eq!(captured.expected_base, base);
+        assert_eq!(captured.wip.head.as_deref(), Some(head.as_str()));
+        assert!(captured.wip.dirty);
+        let changed: Vec<(&str, ChangeKind)> = captured
+            .wip
+            .changed
+            .iter()
+            .map(|change| (change.path.as_str(), change.kind))
+            .collect();
+        assert!(
+            changed.contains(&("a.txt", ChangeKind::Modified)),
+            "{changed:?}"
+        );
+        assert!(
+            changed.contains(&("del.txt", ChangeKind::Deleted)),
+            "{changed:?}"
+        );
+        assert!(
+            changed.contains(&("d.txt", ChangeKind::Added)),
+            "{changed:?}"
+        );
+        // The capture left the host's index and working tree untouched.
+        assert_eq!(test_git(&repo, &["status", "--porcelain"]), status_before);
+        assert!(!repo.join(".git/index.lock").exists());
+
+        // The image is never opened: only its sidecar exists.
+        let image = temp.path().join("work.img");
+        // Built by hand, like the JSON below, so the test does not reach
+        // into ext4kit's internal `tracked` module.
+        let sidecar = {
+            let mut name = image.as_os_str().to_os_string();
+            name.push(".ext4kit-tracked");
+            std::path::PathBuf::from(name)
+        };
+        std::fs::write(
+            &sidecar,
+            serde_json::json!({
+                "version": 1,
+                "label": label,
+                "repos": [{
+                    "root": root,
+                    "base_commit": base,
+                    "dirty_at_create": false,
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reports = Ext4kitRebaser::new()
+            .rebase(
+                &image,
+                label,
+                &[RebaseTarget {
+                    root: root.clone(),
+                    new_base: captured.wip.commit.clone(),
+                    dirty: captured.wip.dirty,
+                    expected_base: base.clone(),
+                }],
+            )
+            .expect("the rebase failed");
+        assert_eq!(reports.len(), 1);
+        let RebaseOutcome::Rebased { previous } = &reports[0].outcome else {
+            panic!("the rebase failed: {:?}", reports[0].outcome);
+        };
+        assert!(!previous.is_empty(), "the rebase retired no refs");
+        assert_eq!(
+            test_git(&repo, &["rev-parse", &format!("refs/ext4kit/{label}/base")]),
+            captured.wip.commit
+        );
+        assert!(
+            !Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/ext4kit/{label}/head")
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "the old head ref survived"
+        );
+        let previous_refs = test_git(
+            &repo,
+            &["for-each-ref", &format!("refs/ext4kit/{label}/previous/")],
+        );
+        assert!(previous_refs.contains("/base"), "{previous_refs}");
+        assert!(previous_refs.contains("/head"), "{previous_refs}");
+
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            record["repos"][0]["base_commit"].as_str(),
+            Some(captured.wip.commit.as_str())
+        );
+        assert_eq!(record["repos"][0]["dirty_at_create"], true);
     }
 }

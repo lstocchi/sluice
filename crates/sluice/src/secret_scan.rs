@@ -116,9 +116,27 @@ impl Report {
     /// The warning block for the snapshot output; empty when clean.
     #[must_use]
     pub fn render(&self) -> Vec<String> {
+        self.render_hits(
+            "warning: a secret was copied into the work disk and published:",
+            "the snapshot is in your repository's objects; treat the secret as \
+             compromised and rotate it before sharing the review",
+        )
+    }
+
+    /// The warning block for a sync's pending changes, before anything is
+    /// sent to the guest.
+    #[must_use]
+    pub fn render_pending(&self) -> Vec<String> {
+        self.render_hits(
+            "warning: a secret from the host is in the changes a sync would send:",
+            "treat the secret as compromised and rotate it before sharing the review",
+        )
+    }
+
+    fn render_hits(&self, heading: &str, advice: &str) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.hits.is_empty() {
-            lines.push("warning: a secret was copied into the work disk and published:".to_owned());
+            lines.push(heading.to_owned());
             for hit in &self.hits {
                 let forms = hit
                     .forms
@@ -131,11 +149,7 @@ impl Report {
                     hit.label, hit.repository, hit.path
                 ));
             }
-            lines.push(
-                "the snapshot is in your repository's objects; treat the secret as \
-                 compromised and rotate it before sharing the review"
-                    .to_owned(),
-            );
+            lines.push(advice.to_owned());
         }
         for skipped in &self.skipped {
             lines.push(format!("note: not scanned (over the size cap): {skipped}"));
@@ -151,7 +165,50 @@ impl Report {
 /// repository. Deleted blobs cannot leak anything and are skipped.
 #[must_use]
 pub fn scan(repositories: &[RepoRef], secrets: &[SecretValue]) -> Report {
-    let needles: Vec<(String, Form, Vec<u8>)> = secrets
+    let needles = needles(secrets);
+    let mut report = Report::default();
+    if needles.is_empty() {
+        return report;
+    }
+    for repository in repositories {
+        let blobs = match changed_blobs(repository) {
+            Ok(blobs) => blobs,
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("{}: {error:#}", repository.root));
+                continue;
+            }
+        };
+        scan_blobs_of(&repository.root, &blobs, &needles, &mut report);
+    }
+    report
+}
+
+/// Scans a known list of `(path, blob)` pairs, without diffing any
+/// refs. A sync uses it for the blobs its captured `wip` commit changed,
+/// before the commit is ever sent to the guest.
+#[must_use]
+pub fn scan_blobs(repository: &str, blobs: &[(String, String)], secrets: &[SecretValue]) -> Report {
+    let needles = needles(secrets);
+    let mut report = Report::default();
+    if needles.is_empty() {
+        return report;
+    }
+    let blobs: Vec<ChangedBlob> = blobs
+        .iter()
+        .map(|(path, sha)| ChangedBlob {
+            sha: sha.clone(),
+            path: path.clone(),
+        })
+        .collect();
+    scan_blobs_of(repository, &blobs, &needles, &mut report);
+    report
+}
+
+/// The literal and encoded forms of every value worth scanning.
+fn needles(secrets: &[SecretValue]) -> Vec<(String, Form, Vec<u8>)> {
+    secrets
         .iter()
         .filter(|secret| secret.value.len() >= MIN_SECRET_BYTES)
         .flat_map(|secret| {
@@ -159,67 +216,51 @@ pub fn scan(repositories: &[RepoRef], secrets: &[SecretValue]) -> Report {
                 .into_iter()
                 .map(move |(form, needle)| (secret.label.clone(), form, needle))
         })
-        .collect();
-    let mut report = Report::default();
-    if needles.is_empty() {
-        return report;
-    }
-    for repository in repositories {
-        scan_repository(repository, &needles, &mut report);
-    }
-    report
+        .collect()
 }
 
-fn scan_repository(repository: &RepoRef, needles: &[(String, Form, Vec<u8>)], report: &mut Report) {
-    let blobs = match changed_blobs(repository) {
-        Ok(blobs) => blobs,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("{}: {error:#}", repository.root));
-            return;
-        }
-    };
+/// Checks every blob in `blobs` for the needles, filling `report`.
+fn scan_blobs_of(
+    root: &str,
+    blobs: &[ChangedBlob],
+    needles: &[(String, Form, Vec<u8>)],
+    report: &mut Report,
+) {
     if blobs.is_empty() {
         return;
     }
     // A header-only pass first: an oversized blob is skipped without git
     // decompressing it into this process.
-    let mut checker = match CatFile::open(repository, true) {
+    let mut checker = match CatFile::open(root, true) {
         Ok(checker) => checker,
         Err(error) => {
-            report
-                .errors
-                .push(format!("{}: {error:#}", repository.root));
+            report.errors.push(format!("{root}: {error:#}"));
             return;
         }
     };
     let mut readable: Vec<&ChangedBlob> = Vec::new();
-    for blob in &blobs {
+    for blob in blobs {
         match checker.header(&blob.sha) {
             Ok(Some((kind, _))) if kind != "blob" => {
                 report.errors.push(format!(
-                    "{} at {}: the path is a {kind}, not a blob",
-                    repository.root, blob.path
+                    "{root} at {}: the path is a {kind}, not a blob",
+                    blob.path
                 ));
             }
             Ok(Some((_, size))) if size > MAX_SCAN_BLOB_BYTES => {
-                report.skipped.push(format!(
-                    "{} in {} ({size} bytes)",
-                    blob.path, repository.root
-                ));
+                report
+                    .skipped
+                    .push(format!("{} in {root} ({size} bytes)", blob.path));
             }
             Ok(Some(_)) => readable.push(blob),
             Ok(None) => {
                 report.errors.push(format!(
-                    "{} at {}: the blob is missing at head",
-                    repository.root, blob.path
+                    "{root} at {}: the blob is missing at head",
+                    blob.path
                 ));
             }
             Err(error) => {
-                report
-                    .errors
-                    .push(format!("{}: {error:#}", repository.root));
+                report.errors.push(format!("{root}: {error:#}"));
                 return;
             }
         }
@@ -230,12 +271,10 @@ fn scan_repository(repository: &RepoRef, needles: &[(String, Form, Vec<u8>)], re
     // The header pass is over; reap it before starting the content pass so
     // only one cat-file child is alive at a time.
     drop(checker);
-    let mut reader = match CatFile::open(repository, false) {
+    let mut reader = match CatFile::open(root, false) {
         Ok(reader) => reader,
         Err(error) => {
-            report
-                .errors
-                .push(format!("{}: {error:#}", repository.root));
+            report.errors.push(format!("{root}: {error:#}"));
             return;
         }
     };
@@ -244,8 +283,8 @@ fn scan_repository(repository: &RepoRef, needles: &[(String, Form, Vec<u8>)], re
             Ok(Some(content)) => content,
             Ok(None) => {
                 report.errors.push(format!(
-                    "{} at {}: the blob is missing at head",
-                    repository.root, blob.path
+                    "{root} at {}: the blob is missing at head",
+                    blob.path
                 ));
                 continue;
             }
@@ -254,12 +293,12 @@ fn scan_repository(repository: &RepoRef, needles: &[(String, Form, Vec<u8>)], re
                 // stop here instead of attributing later blobs to this path.
                 report
                     .errors
-                    .push(format!("{} at {}: {error:#}", repository.root, blob.path));
+                    .push(format!("{root} at {}: {error:#}", blob.path));
                 return;
             }
         };
         report.blobs += 1;
-        record_hits(needles, &content, repository, &blob.path, report);
+        record_hits(needles, &content, root, &blob.path, report);
     }
 }
 
@@ -269,7 +308,7 @@ fn scan_repository(repository: &RepoRef, needles: &[(String, Form, Vec<u8>)], re
 fn record_hits(
     needles: &[(String, Form, Vec<u8>)],
     content: &[u8],
-    repository: &RepoRef,
+    root: &str,
     path: &str,
     report: &mut Report,
 ) {
@@ -291,7 +330,7 @@ fn record_hits(
         report.hits.push(Hit {
             label: label.to_owned(),
             forms,
-            repository: repository.root.clone(),
+            repository: root.to_owned(),
             path: path.to_owned(),
         });
     }
@@ -373,7 +412,7 @@ struct CatFile {
 }
 
 impl CatFile {
-    fn open(repository: &RepoRef, check_only: bool) -> Result<Self> {
+    fn open(root: &str, check_only: bool) -> Result<Self> {
         let mode = if check_only {
             "--batch-check"
         } else {
@@ -381,14 +420,14 @@ impl CatFile {
         };
         let mut child = Command::new("git")
             .arg("-C")
-            .arg(&repository.root)
+            .arg(root)
             .args(["cat-file", mode])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Nothing reads stderr; a full pipe would stall the child.
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("cannot start git cat-file in {}", repository.root))?;
+            .with_context(|| format!("cannot start git cat-file in {root}"))?;
         let stdin = child
             .stdin
             .take()
@@ -796,6 +835,39 @@ mod tests {
         let repo = repo_with_base(&temp);
         commit_file(&repo, "short.txt", b"secret=short\n");
         assert_eq!(scan_with(&repo, b"short").hits.len(), 0);
+    }
+
+    #[test]
+    fn a_captured_blob_list_is_scanned_without_refs() {
+        let temp = TempDir::new().unwrap();
+        let repo = repo_with_base(&temp);
+        commit_file(
+            &repo,
+            "src/settings.json",
+            &[b"key=", SECRET, b"\n"].concat(),
+        );
+        let blob = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD:src/settings.json"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let report = scan_blobs(
+            &repo.display().to_string(),
+            &[("src/settings.json".to_owned(), blob)],
+            &[SecretValue::new("API_KEY", SECRET.to_vec())],
+        );
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        assert_eq!(report.hits[0].path, "src/settings.json");
+        let text = report.render_pending().join("\n");
+        assert!(text.contains("changes a sync would send"), "{text}");
+        assert!(!text.contains("super-secret"), "the value leaked: {text}");
     }
 
     #[test]

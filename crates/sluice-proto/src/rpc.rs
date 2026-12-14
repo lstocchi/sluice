@@ -50,6 +50,13 @@ pub enum Request {
     /// exited, or another client is already attached — it does not upgrade;
     /// the supervisor writes the error and closes the connection.
     Attach { cols: u16, rows: u16 },
+    /// Capture the host's working tree and make it the guest's `/work`,
+    /// restarting the review chain. `force` carries the sync on when the
+    /// pre-sync snapshot fails or a secret scan finds an injected value.
+    ///
+    /// The supervisor owns the whole flow: the pre-sync snapshot, the
+    /// capture, the bundle, the guest round-trip and the tracking rebase.
+    Sync { force: bool },
 }
 
 /// One reply from the supervisor.
@@ -110,6 +117,8 @@ mod tests {
                 cols: 120,
                 rows: 40,
             },
+            Request::Sync { force: true },
+            Request::Sync { force: false },
         ];
         for request in requests {
             let json = serde_json::to_vec(&request).unwrap();

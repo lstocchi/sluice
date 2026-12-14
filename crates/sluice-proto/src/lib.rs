@@ -12,7 +12,8 @@ pub mod channel;
 pub mod rpc;
 
 pub use channel::{
-    AgentSpec, GuestMode, LogStream, MAX_FRAME_LEN, Message, PROTOCOL_VERSION, read_frame,
+    AgentSpec, GuestMode, LogStream, MAX_FRAME_LEN, MAX_SYNC_BUNDLE_BYTES, Message,
+    PROTOCOL_VERSION, SYNC_BRANCH, SYNC_CHUNK_BYTES, SYNC_REF_PREFIX, SyncFailureKind, read_frame,
     write_frame,
 };
 

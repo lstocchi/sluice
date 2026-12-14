@@ -18,11 +18,31 @@ use crate::{AgentState, VmState};
 /// [`Message::Console`], [`Message::AgentInput`] and
 /// [`Message::AgentResize`]; a version-1 guest has no terminal to attach
 /// to, so the handshake refuses the mismatch instead of half-working.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// Version 3 adds the sync frames (`SyncBegin`, `SyncChunk`, `SyncEnd`,
+/// `SyncDone`, `SyncFailed`); a version-2 guest does not know them.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The largest accepted frame. Credential files, log chunks and terminal
 /// chunks are small; anything larger is a bug or an attack.
 pub const MAX_FRAME_LEN: u32 = 8 * 1024 * 1024;
+
+/// The largest [`Message::SyncChunk`] payload. A frame also carries the
+/// JSON encoding of the bytes (an array of numbers, up to four characters
+/// per byte), so this stays well below [`MAX_FRAME_LEN`].
+pub const SYNC_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// The largest bundle a guest accepts. It is a sanity bound, not a budget:
+/// the host already limits a capture to the image's size.
+pub const MAX_SYNC_BUNDLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// The guest branch a sync checks out. It is fixed and reset on every
+/// sync, never named after the host branch.
+pub const SYNC_BRANCH: &str = "sluice-sync";
+
+/// The ref namespace a sync's temporary ref lives in; the full ref is
+/// `refs/sluice/sync/<label>`.
+pub const SYNC_REF_PREFIX: &str = "refs/sluice/sync/";
 
 /// Where the guest is in its lifecycle.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -42,6 +62,25 @@ pub enum LogStream {
     Stdout,
     Stderr,
     Console,
+}
+
+/// Why the guest could not apply a sync.
+///
+/// The host branches on the kind; `error` is only ever shown to the user,
+/// after the host has capped and stripped it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncFailureKind {
+    /// The bundle was thin and the guest lacks the prerequisite commit;
+    /// the host retries once with a full bundle.
+    MissingPrerequisite,
+    /// A git command failed, or git is not installed in the agent image.
+    GitFailed,
+    /// The request itself was malformed: a bad id, workdir, ref, commit
+    /// id, bundle length or chunk sequence.
+    BadRequest,
+    /// Writing the bundle to a temporary file failed.
+    Io,
 }
 
 /// The agent command and its working directory inside the work disk.
@@ -116,6 +155,32 @@ pub enum Message {
     ThawFailed { lease: u64, error: String },
     /// Guest → host: current state, in reply to a status request.
     Status { vm: VmState, agent: AgentState },
+    /// Host → guest: start a sync. `head` is the host's current branch tip
+    /// (`None` for an unborn HEAD), `wip` is the captured commit whose tree
+    /// becomes the working tree, and `bundle_len` is the exact number of
+    /// bytes the following [`Message::SyncChunk`] frames carry.
+    SyncBegin {
+        id: u64,
+        workdir: String,
+        sync_ref: String,
+        head: Option<String>,
+        wip: String,
+        bundle_len: u64,
+    },
+    /// Host → guest: the next slice of the bundle, at most
+    /// [`SYNC_CHUNK_BYTES`] long.
+    SyncChunk { id: u64, data: Vec<u8> },
+    /// Host → guest: the bundle is complete; apply it.
+    SyncEnd { id: u64 },
+    /// Guest → host: the sync was applied.
+    SyncDone { id: u64 },
+    /// Guest → host: the sync failed. `error` is untrusted text for the
+    /// user; the host caps it and strips control sequences.
+    SyncFailed {
+        id: u64,
+        kind: SyncFailureKind,
+        error: String,
+    },
     /// Host → guest: unmount /work, stop the agent and power off.
     PowerOff,
     /// Either direction: a non-fatal error worth logging.
@@ -235,6 +300,33 @@ mod tests {
                 vm: VmState::Running,
                 agent: AgentState::Exited { code: Some(1) },
             },
+            Message::SyncBegin {
+                id: 9,
+                workdir: "/work/src".to_owned(),
+                sync_ref: "refs/sluice/sync/demo-3f9a1c".to_owned(),
+                head: Some("0".repeat(40)),
+                wip: "1".repeat(40),
+                bundle_len: 12_345,
+            },
+            Message::SyncBegin {
+                id: 9,
+                workdir: "/work/src".to_owned(),
+                sync_ref: "refs/sluice/sync/demo-3f9a1c".to_owned(),
+                head: None,
+                wip: "1".repeat(64),
+                bundle_len: 0,
+            },
+            Message::SyncChunk {
+                id: 9,
+                data: b"bundle".to_vec(),
+            },
+            Message::SyncEnd { id: 9 },
+            Message::SyncDone { id: 9 },
+            Message::SyncFailed {
+                id: 9,
+                kind: SyncFailureKind::MissingPrerequisite,
+                error: "the base is missing".to_owned(),
+            },
             Message::PowerOff,
             Message::Error {
                 message: "oops".to_owned(),
@@ -312,5 +404,28 @@ mod tests {
         write_frame(&mut bytes, &message).unwrap();
         let expected = u32::try_from(bytes.len() - 4).unwrap();
         assert_eq!(&bytes[..4], &expected.to_be_bytes());
+    }
+
+    #[test]
+    fn a_full_sync_chunk_still_fits_in_one_frame() {
+        // Every byte serializes as a JSON number, so 0xff is the widest
+        // spelling ("255,"). The chunk size must leave room for the rest
+        // of the frame.
+        let message = Message::SyncChunk {
+            id: u64::MAX,
+            data: vec![0xff; SYNC_CHUNK_BYTES],
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &message).unwrap();
+        assert!(
+            bytes.len() <= MAX_FRAME_LEN as usize + 4,
+            "{} bytes",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn the_sync_bundle_cap_is_above_one_chunk() {
+        assert!(MAX_SYNC_BUNDLE_BYTES >= SYNC_CHUNK_BYTES as u64);
     }
 }

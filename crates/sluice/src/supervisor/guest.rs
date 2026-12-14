@@ -15,8 +15,8 @@ use sluice_proto::{
     AgentSpec, GuestMode, LogStream, Message, PROTOCOL_VERSION, read_frame, write_frame,
 };
 use std::io::BufReader;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::config::AgentConfig;
@@ -255,6 +255,18 @@ pub enum GuestEvent {
         lease: u64,
         error: String,
     },
+    /// The guest applied a sync.
+    SyncDone {
+        connection: u64,
+        id: u64,
+    },
+    /// The guest could not apply a sync. `error` is untrusted text.
+    SyncFailed {
+        connection: u64,
+        id: u64,
+        kind: sluice_proto::SyncFailureKind,
+        error: String,
+    },
     /// A protocol or peer error worth logging but not a channel end.
     Warning {
         connection: u64,
@@ -270,6 +282,7 @@ pub enum GuestEvent {
 pub struct GuestLink {
     connection: u64,
     outbox: Sender<Message>,
+    backlog: Arc<SyncBacklog>,
     /// A duplicate of the connection used to tear it down on drop, so the
     /// reader thread of a connection the supervisor abandoned does not
     /// stay blocked forever.
@@ -303,6 +316,7 @@ impl GuestLink {
     pub fn control(&self) -> GuestControl {
         GuestControl {
             outbox: self.outbox.clone(),
+            backlog: Arc::clone(&self.backlog),
         }
     }
 }
@@ -311,6 +325,98 @@ impl GuestLink {
 #[derive(Clone, Debug)]
 pub struct GuestControl {
     outbox: Sender<Message>,
+    backlog: Arc<SyncBacklog>,
+}
+
+/// How many [`Message::SyncChunk`] frames are queued for the writer and
+/// not yet written to the socket.
+///
+/// The outbox is unbounded because the event loop must never block on it
+/// (a thaw or a keystroke has to go out at once). A sync driver, which can
+/// block, uses this count to keep only a few chunks queued, so a large
+/// bundle neither sits in supervisor memory nor delays the frames queued
+/// behind it, and so the driver knows when the last chunk has actually
+/// left.
+#[derive(Debug, Default)]
+pub struct SyncBacklog {
+    state: Mutex<BacklogState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct BacklogState {
+    queued: usize,
+    /// The writer is gone; nothing queued will ever be written.
+    closed: bool,
+}
+
+/// What [`GuestControl::wait_sync_backlog`] saw.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BacklogWait {
+    /// At most the requested number of chunks are still queued.
+    Ready,
+    /// The connection's writer stopped; queued chunks are lost.
+    Closed,
+    /// The wait timed out with more chunks still queued.
+    Pending,
+}
+
+impl SyncBacklog {
+    fn update(&self, change: impl FnOnce(&mut BacklogState)) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut state);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn push(&self) {
+        self.update(|state| state.queued += 1);
+    }
+
+    fn written(&self) {
+        self.update(|state| state.queued = state.queued.saturating_sub(1));
+    }
+
+    fn close(&self) {
+        self.update(|state| state.closed = true);
+    }
+
+    fn wait(&self, at_most: usize, timeout: Duration) -> BacklogWait {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                !state.closed && state.queued > at_most
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            BacklogWait::Closed
+        } else if state.queued <= at_most {
+            BacklogWait::Ready
+        } else {
+            BacklogWait::Pending
+        }
+    }
+}
+
+/// The writer's end of the outbox. Dropping it, on whatever path the
+/// connection ends, marks the sync backlog closed so a driver waiting for
+/// chunks to drain stops waiting.
+struct Outbox {
+    requests: Receiver<Message>,
+    backlog: Arc<SyncBacklog>,
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        self.backlog.close();
+    }
 }
 
 impl GuestControl {
@@ -340,6 +446,67 @@ impl GuestControl {
             .send(Message::AgentResize { cols, rows })
             .is_ok()
     }
+
+    /// Starts a sync. Returns false when the channel is closed.
+    pub fn sync_begin(
+        &self,
+        id: u64,
+        workdir: String,
+        sync_ref: String,
+        head: Option<String>,
+        wip: String,
+        bundle_len: u64,
+    ) -> bool {
+        self.outbox
+            .send(Message::SyncBegin {
+                id,
+                workdir,
+                sync_ref,
+                head,
+                wip,
+                bundle_len,
+            })
+            .is_ok()
+    }
+
+    /// Sends one bundle chunk. Returns false when the channel is closed.
+    pub fn sync_chunk(&self, id: u64, data: Vec<u8>) -> bool {
+        self.backlog.push();
+        if self.outbox.send(Message::SyncChunk { id, data }).is_ok() {
+            true
+        } else {
+            self.backlog.close();
+            false
+        }
+    }
+
+    /// A control with no connection behind it, for unit tests: the
+    /// returned receiver sees every queued message, and nothing ever
+    /// writes the chunks, so the backlog only grows.
+    #[cfg(test)]
+    #[must_use]
+    pub fn detached() -> (Self, Receiver<Message>) {
+        let (outbox, requests) = std::sync::mpsc::channel();
+        (
+            Self {
+                outbox,
+                backlog: Arc::new(SyncBacklog::default()),
+            },
+            requests,
+        )
+    }
+
+    /// Waits up to `timeout` until at most `at_most` sync chunks are still
+    /// queued for the writer. `at_most == 0` means every chunk sent so far
+    /// has been written to the socket.
+    pub fn wait_sync_backlog(&self, at_most: usize, timeout: Duration) -> BacklogWait {
+        self.backlog.wait(at_most, timeout)
+    }
+
+    /// Finishes a sync's bundle. Returns false when the channel is closed.
+    pub fn sync_end(&self, id: u64) -> bool {
+        self.outbox.send(Message::SyncEnd { id }).is_ok()
+    }
 }
 
 /// Serves one accepted connection on a background thread.
@@ -351,11 +518,17 @@ pub fn serve(
     events: SyncSender<GuestEvent>,
 ) -> GuestLink {
     let (outbox, requests) = std::sync::mpsc::channel();
+    let backlog = Arc::new(SyncBacklog::default());
+    let writer_end = Outbox {
+        requests,
+        backlog: Arc::clone(&backlog),
+    };
     let closer = stream.try_clone().ok();
-    std::thread::spawn(move || run(connection, stream, &setup, &events, requests));
+    std::thread::spawn(move || run(connection, stream, &setup, &events, writer_end));
     GuestLink {
         connection,
         outbox,
+        backlog,
         closer,
     }
 }
@@ -367,7 +540,7 @@ fn run(
     stream: UnixStream,
     setup: &GuestSetup,
     events: &SyncSender<GuestEvent>,
-    requests: Receiver<Message>,
+    requests: Outbox,
 ) {
     // Accepted sockets inherit the listener's non-blocking mode on Windows
     // and BSDs (not on Linux); the connection threads use blocking calls
@@ -434,6 +607,13 @@ fn run(
                 lease,
                 error,
             },
+            Ok(Some(Message::SyncDone { id })) => GuestEvent::SyncDone { connection, id },
+            Ok(Some(Message::SyncFailed { id, kind, error })) => GuestEvent::SyncFailed {
+                connection,
+                id,
+                kind,
+                error,
+            },
             Ok(Some(Message::Error { message })) => GuestEvent::Warning {
                 connection,
                 message,
@@ -471,10 +651,13 @@ fn run(
 
 /// Writes host requests (power-off today, freeze/thaw with snapshots)
 /// until the connection closes.
-fn forward_requests(mut writer: UnixStream, requests: &Receiver<Message>) {
-    for request in requests {
+fn forward_requests(mut writer: UnixStream, outbox: &Outbox) {
+    for request in &outbox.requests {
         if write_frame(&mut writer, &request).is_err() {
             return;
+        }
+        if matches!(request, Message::SyncChunk { .. }) {
+            outbox.backlog.written();
         }
     }
 }
@@ -598,6 +781,36 @@ mod tests {
         let sandbox = fixture.ctx.store.load("demo").unwrap();
         let agent = fixture.ctx.config.agent("test").unwrap();
         GuestSetup::prepare(&sandbox, agent, &InMemorySecretStore::new()).unwrap()
+    }
+
+    #[test]
+    fn the_sync_backlog_counts_queued_chunks_and_reports_a_closed_writer() {
+        let backlog = Arc::new(SyncBacklog::default());
+        let short = Duration::from_millis(10);
+        assert_eq!(backlog.wait(0, short), BacklogWait::Ready);
+        backlog.push();
+        backlog.push();
+        assert_eq!(backlog.wait(1, short), BacklogWait::Pending);
+        assert_eq!(backlog.wait(2, short), BacklogWait::Ready);
+
+        // A write on another thread wakes the waiter.
+        let writer = Arc::clone(&backlog);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer.written();
+            writer.written();
+        });
+        assert_eq!(backlog.wait(0, Duration::from_secs(5)), BacklogWait::Ready);
+        handle.join().unwrap();
+
+        // Dropping the writer's end closes the backlog, whatever is queued.
+        backlog.push();
+        let (_sender, requests) = std::sync::mpsc::channel();
+        drop(Outbox {
+            requests,
+            backlog: Arc::clone(&backlog),
+        });
+        assert_eq!(backlog.wait(0, Duration::from_secs(5)), BacklogWait::Closed);
     }
 
     /// The guest's half of a socket pair, with its own writer.
