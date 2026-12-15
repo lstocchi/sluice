@@ -775,42 +775,32 @@ fn guard_retry(failure: SnapshotFailure, thaw_confirmed: bool, thaw_note: &str) 
 }
 
 /// A report whose repositories refused publication, classified for the
-/// retry policy. A concurrent compare-and-swap is retryable; a
-/// `before_publish` refusal means the lease was lost. Shared with `rm`,
-/// whose final snapshot must not treat a partial report as success.
+/// retry policy. Each failed repository carries its own kind and a lost
+/// compare-and-swap is `Concurrent`; a non-retryable kind wins over a
+/// retryable one, because a retry cannot clear it. Every repository that
+/// did not publish is named in the message. Shared with `rm`, whose final
+/// snapshot must not treat a partial report as success.
 pub(crate) fn report_failure(report: &SnapshotReport) -> Option<SnapshotFailure> {
-    if report.has_concurrent() {
-        return Some(SnapshotFailure::new(
-            SnapshotFailureKind::Concurrent,
-            "a repository's head moved while the snapshot was being built",
-        ));
+    let mut kinds = Vec::new();
+    let mut reasons = Vec::new();
+    for repo in &report.repos {
+        let (kind, reason) = match &repo.outcome {
+            RepoSnapshotOutcome::Failed(failure) => (failure.kind, failure.to_string()),
+            RepoSnapshotOutcome::Concurrent => (
+                SnapshotFailureKind::Concurrent,
+                "its head moved while the snapshot was being built".to_owned(),
+            ),
+            RepoSnapshotOutcome::Published(_) | RepoSnapshotOutcome::NoChanges => continue,
+        };
+        kinds.push(kind);
+        reasons.push(format!("{}: {reason}", repo.root));
     }
-    let failed: Vec<&RepoSnapshot> = report
-        .repos
+    let kind = kinds
         .iter()
-        .filter(|repo| matches!(repo.outcome, RepoSnapshotOutcome::Failed(_)))
-        .collect();
-    if failed.is_empty() {
-        return None;
-    }
-    let before_publish = failed.iter().any(|repo| match &repo.outcome {
-        RepoSnapshotOutcome::Failed(failure) => failure.lease_lost,
-        _ => false,
-    });
-    let kind = if before_publish {
-        SnapshotFailureKind::FreezeLost
-    } else {
-        SnapshotFailureKind::Other
-    };
-    let message = failed
-        .iter()
-        .map(|repo| match &repo.outcome {
-            RepoSnapshotOutcome::Failed(reason) => format!("{}: {reason}", repo.root),
-            _ => repo.root.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    Some(SnapshotFailure::new(kind, message))
+        .copied()
+        .find(|kind| !kind.retryable())
+        .or_else(|| kinds.first().copied())?;
+    Some(SnapshotFailure::new(kind, reasons.join("; ")))
 }
 
 /// Renders a successful run: per-repository outcomes, the freeze window
@@ -922,6 +912,7 @@ pub(crate) fn render_footer(lines: &mut Vec<String>, label: &str, report: &Snaps
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ext4kit::RepoSnapshotFailure;
 
     fn report(repos: Vec<(&str, RepoSnapshotOutcome)>) -> SnapshotReport {
         SnapshotReport {
@@ -991,6 +982,53 @@ mod tests {
             merged.repos[0].outcome,
             RepoSnapshotOutcome::Published("aaa".to_owned())
         );
+    }
+
+    fn failed(kind: SnapshotFailureKind, reason: &str) -> RepoSnapshotOutcome {
+        RepoSnapshotOutcome::Failed(RepoSnapshotFailure {
+            reason: reason.to_owned(),
+            kind,
+        })
+    }
+
+    #[test]
+    fn a_non_retryable_repository_failure_outranks_retryable_ones() {
+        let mixed = report(vec![
+            ("/a", RepoSnapshotOutcome::Concurrent),
+            ("/b", failed(SnapshotFailureKind::FreezeLost, "freeze lost")),
+            (
+                "/c",
+                failed(SnapshotFailureKind::BudgetExceeded, "over budget"),
+            ),
+            ("/d", RepoSnapshotOutcome::NoChanges),
+        ]);
+        let failure = report_failure(&mixed).unwrap();
+        assert_eq!(failure.kind, SnapshotFailureKind::BudgetExceeded);
+        for part in ["/a: its head moved", "/b: freeze lost", "/c: over budget"] {
+            assert!(failure.message.contains(part), "{}", failure.message);
+        }
+        assert!(!failure.message.contains("/d"), "{}", failure.message);
+    }
+
+    #[test]
+    fn retryable_repository_failures_stay_retryable() {
+        let retryable = report(vec![
+            ("/a", RepoSnapshotOutcome::Concurrent),
+            ("/b", failed(SnapshotFailureKind::FreezeLost, "freeze lost")),
+        ]);
+        let failure = report_failure(&retryable).unwrap();
+        assert!(failure.kind.retryable());
+        assert!(
+            failure.message.contains("/b: freeze lost"),
+            "{}",
+            failure.message
+        );
+
+        let clean = report(vec![(
+            "/a",
+            RepoSnapshotOutcome::Published("aaa".to_owned()),
+        )]);
+        assert_eq!(report_failure(&clean), None);
     }
 
     #[test]

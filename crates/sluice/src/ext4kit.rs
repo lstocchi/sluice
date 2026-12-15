@@ -208,34 +208,67 @@ pub enum RepoSnapshotOutcome {
 pub struct RepoSnapshotFailure {
     /// ext4kit's description of the failure.
     pub reason: String,
-    /// The `before_publish` hook refused publication because the freeze
-    /// lease was gone. Taken from ext4kit's typed gates, never from text.
-    pub lease_lost: bool,
+    /// The retry category, classified from ext4kit's typed failure the
+    /// same way as a run-level error, never from text.
+    pub kind: SnapshotFailureKind,
 }
 
 impl RepoSnapshotFailure {
-    /// A failure that is not a lost lease, for tests.
+    /// A failure of kind [`SnapshotFailureKind::Other`], for tests.
     #[cfg(test)]
     #[must_use]
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
-            lease_lost: false,
+            kind: SnapshotFailureKind::Other,
         }
     }
 }
 
 impl From<&ext4kit::api::RepoFailure> for RepoSnapshotFailure {
     fn from(failure: &ext4kit::api::RepoFailure) -> Self {
-        let lease_lost = matches!(
-            failure,
-            ext4kit::api::RepoFailure::Refused { gates, .. } if gates.contains(&Gate::BeforePublish)
-        );
-        Self {
-            reason: failure.to_string(),
-            lease_lost,
-        }
+        use ext4kit::api::RepoFailure;
+        // ext4kit re-runs the state gates per repository just before the
+        // ref update, so a freeze lost mid-run or a journal that filled up
+        // arrives here rather than as a run-level refusal.
+        let kind = match failure {
+            RepoFailure::Refused { gates, .. } => gates_kind(gates),
+            RepoFailure::BudgetExceeded(_) => SnapshotFailureKind::BudgetExceeded,
+            RepoFailure::Repository(_) | RepoFailure::Build(_) | RepoFailure::Git(_) => {
+                SnapshotFailureKind::Other
+            }
+        };
+        // ext4kit keeps the remedies out of the display text, as it does
+        // for a run-level refusal, so they are added the same way.
+        let reason = match failure {
+            RepoFailure::Refused { gates, .. } => std::iter::once(failure.to_string())
+                .chain(gates.iter().map(|gate| gate.remedy().to_owned()))
+                .collect::<Vec<_>>()
+                .join("; "),
+            _ => failure.to_string(),
+        };
+        Self { reason, kind }
     }
+}
+
+/// The retry category of one fired gate.
+fn gate_kind(gate: Gate) -> SnapshotFailureKind {
+    match gate {
+        Gate::JournalNotEmpty => SnapshotFailureKind::JournalNotEmpty,
+        Gate::FreezeLost | Gate::BeforePublish => SnapshotFailureKind::FreezeLost,
+        Gate::Unstable => SnapshotFailureKind::Unstable,
+    }
+}
+
+/// The retry category of a set of fired gates: a non-retryable gate wins,
+/// because a retry cannot clear it.
+fn gates_kind(gates: &[Gate]) -> SnapshotFailureKind {
+    let kinds = gates.iter().map(|gate| gate_kind(*gate));
+    kinds
+        .clone()
+        .find(|kind| !kind.retryable())
+        .or_else(|| kinds.clone().next())
+        .unwrap_or(SnapshotFailureKind::Other)
 }
 
 impl std::fmt::Display for RepoSnapshotFailure {
@@ -261,17 +294,6 @@ pub struct SnapshotReport {
     pub notes: Vec<String>,
     /// The gates an `--allow-unstable` run published despite.
     pub gates: Vec<String>,
-}
-
-impl SnapshotReport {
-    /// Whether any repository lost its compare-and-swap, which a retry can
-    /// resolve.
-    #[must_use]
-    pub fn has_concurrent(&self) -> bool {
-        self.repos
-            .iter()
-            .any(|repo| repo.outcome == RepoSnapshotOutcome::Concurrent)
-    }
 }
 
 /// ext4kit's default per-blob limit for a snapshot, in bytes. `sluice
@@ -444,14 +466,7 @@ fn classify_error(error: &ext4kit::api::Error) -> SnapshotFailure {
             SnapshotFailureKind::UuidMismatch,
             format!("{chain}; pass --ignore-uuid to snapshot it anyway"),
         ),
-        ApiError::Refused(gate) => {
-            let kind = match gate {
-                Gate::JournalNotEmpty => SnapshotFailureKind::JournalNotEmpty,
-                Gate::FreezeLost | Gate::BeforePublish => SnapshotFailureKind::FreezeLost,
-                Gate::Unstable => SnapshotFailureKind::Unstable,
-            };
-            (kind, format!("{chain}; {}", gate.remedy()))
-        }
+        ApiError::Refused(gate) => (gate_kind(*gate), format!("{chain}; {}", gate.remedy())),
         ApiError::Io { .. }
         | ApiError::NotFound(_)
         | ApiError::InvalidInput(_)
@@ -864,18 +879,6 @@ mod tests {
     }
 
     #[test]
-    fn the_report_knows_which_repositories_did_not_publish() {
-        let mut report = fake_snapshot_report();
-        assert!(!report.has_concurrent());
-
-        report.repos[0].outcome = RepoSnapshotOutcome::Concurrent;
-        assert!(report.has_concurrent());
-
-        report.repos[0].outcome = RepoSnapshotOutcome::Failed(RepoSnapshotFailure::new("boom"));
-        assert!(!report.has_concurrent());
-    }
-
-    #[test]
     fn run_level_errors_are_classified_for_the_retry_policy() {
         use ext4kit::api::{Error as ApiError, UuidMismatch};
         // `BudgetExceeded` has no public constructor, so its arm is covered
@@ -932,20 +935,47 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_lease_is_read_from_the_typed_gates() {
+    fn repository_failures_are_classified_from_the_typed_gates() {
         use ext4kit::api::RepoFailure;
-        let refused = |gates: Vec<Gate>| {
+        let kind = |gates: Vec<Gate>| {
             RepoSnapshotFailure::from(&RepoFailure::Refused {
                 gates,
                 changed_paths: Vec::new(),
             })
+            .kind
         };
-        assert!(refused(vec![Gate::BeforePublish]).lease_lost);
-        assert!(refused(vec![Gate::Unstable, Gate::BeforePublish]).lease_lost);
-        assert!(!refused(vec![Gate::Unstable]).lease_lost);
-        // Text that happens to carry the gate's wording is not a refusal.
+        assert_eq!(
+            kind(vec![Gate::BeforePublish]),
+            SnapshotFailureKind::FreezeLost
+        );
+        // A freeze lost between the build and the ref update.
+        assert_eq!(
+            kind(vec![Gate::FreezeLost]),
+            SnapshotFailureKind::FreezeLost
+        );
+        assert_eq!(kind(vec![Gate::Unstable]), SnapshotFailureKind::Unstable);
+        assert_eq!(
+            kind(vec![Gate::Unstable, Gate::BeforePublish]),
+            SnapshotFailureKind::Unstable
+        );
+        // A retry cannot clear a full journal, so it outranks the rest.
+        assert_eq!(
+            kind(vec![Gate::BeforePublish, Gate::JournalNotEmpty]),
+            SnapshotFailureKind::JournalNotEmpty
+        );
+        // The remedy rides along, as it does for a run-level refusal.
+        let journal = RepoSnapshotFailure::from(&RepoFailure::Refused {
+            gates: vec![Gate::JournalNotEmpty],
+            changed_paths: Vec::new(),
+        });
+        assert!(
+            journal.reason.contains(Gate::JournalNotEmpty.remedy()),
+            "{}",
+            journal.reason
+        );
+        // Text that happens to carry a gate's wording is not a refusal.
         let git = RepoSnapshotFailure::from(&RepoFailure::Git(Gate::BeforePublish.to_string()));
-        assert!(!git.lease_lost);
+        assert_eq!(git.kind, SnapshotFailureKind::Other);
     }
 
     #[test]
