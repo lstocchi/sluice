@@ -273,11 +273,10 @@ of the recovery boot. It is deleted with the sandbox on a successful
 
 ## Current limits
 
-- **The work disk is found by UUID from the ext4kit sidecar.** The
-  transitional `ext4kit create` CLI writes no volume label and does not
-  print the filesystem UUID, so the VMM child reads `image_uuid` from the
-  tracking sidecar. That read goes away when ext4kit's library returns
-  `fs_uuid`.
+- **The work disk is found by UUID, not by volume label.** `new` stores
+  the filesystem UUID ext4kit's create report returned in `sandbox.toml`,
+  and `start` puts it in `sluice.work_uuid`. ext4kit writes no volume
+  label yet, so the guest's `sluice-work` label never matches.
 - **Runtime egress entries do not survive a restart.** gvproxy holds
   them until the sandbox stops; the agent's `egress` list is what `start`
   applies again. `egress add`/`rm` also require a live VM (`starting` or

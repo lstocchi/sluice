@@ -530,11 +530,10 @@ dependencies = [
 [[package]]
 name = "ext4kit"
 version = "0.1.0"
-source = "git+https://github.com/redhat-developer/ext4kit?rev=fb6ff413bcfec1041016c5794701857a89bce97c#fb6ff413bcfec1041016c5794701857a89bce97c"
+source = "git+https://github.com/redhat-developer/ext4kit?rev=a2d201e6693180063d3922221cc64c126fa2fabd#a2d201e6693180063d3922221cc64c126fa2fabd"
 dependencies = [
  "anyhow",
  "bollard",
- "clap",
  "dua-core",
  "flate2",
  "futures-util",

@@ -277,7 +277,9 @@ fn materialize(
             .collect(),
     };
     *refs_may_exist = true;
-    ctx.ext4kit.create(&spec)?;
+    // The UUID identifies the work filesystem to the guest, so it has to be
+    // in `sandbox.toml` before the sandbox counts as complete.
+    let work_uuid = ctx.ext4kit.create(&spec)?.work_uuid;
 
     let mut secret_refs = Vec::with_capacity(plan.env.values.len());
     for (key, value) in &plan.env.values {
@@ -295,6 +297,7 @@ fn materialize(
         agent: options.agent.clone(),
         agent_tag: options.agent_tag.clone(),
         image: plan.image.clone(),
+        work_uuid,
         created_unix: now_unix(),
         include_ignored: options.include_ignored,
         resources: Resources {
@@ -571,6 +574,12 @@ mod tests {
             fs::read(&fixture.cache).unwrap()
         );
         assert!(fixture.home.work_image("demo").is_file());
+        // The UUID the builder returned is what `start` puts on the kernel
+        // command line, so it must be in the state file rather than read
+        // back out of ext4kit's sidecar.
+        assert_eq!(sandbox.work_uuid, crate::ext4kit::FAKE_WORK_UUID);
+        let state = fs::read_to_string(fixture.home.sandbox_toml("demo")).unwrap();
+        assert!(state.contains("work_uuid"), "{state}");
 
         let calls = fixture.ext4kit.calls();
         assert_eq!(calls.len(), 1);
@@ -719,9 +728,10 @@ mod tests {
     }
 
     #[test]
-    fn folder_targets_must_be_inside_work() {
+    fn folder_targets_must_be_below_work() {
         let fixture = fixture();
-        for target in ["/", "/etc", "/workflow"] {
+        // `/work` itself is the work image's root, not a folder target.
+        for target in ["/", "/work", "/etc", "/workflow"] {
             let options = NewOptions {
                 name: "demo".to_owned(),
                 agent: "test".to_owned(),
@@ -729,7 +739,7 @@ mod tests {
                 ..NewOptions::default()
             };
             let error = run(&fixture.ctx, &options).unwrap_err().to_string();
-            assert!(error.contains("inside /work"), "{target}: {error}");
+            assert!(error.contains("below /work"), "{target}: {error}");
         }
     }
 
@@ -800,8 +810,8 @@ mod tests {
             name: "demo".to_owned(),
             agent: "test".to_owned(),
             folders: vec![
-                format!("{}:/work", fixture.repo.display()),
-                format!("{}:/work/nested", nested.display()),
+                format!("{}:/work/repo", fixture.repo.display()),
+                format!("{}:/work/repo/nested", nested.display()),
             ],
             ..NewOptions::default()
         };

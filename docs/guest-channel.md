@@ -231,13 +231,11 @@ rather than re-reading the host files or the secret store. A missing
 secret or unreadable credential file fails `sluice start` rather than
 booting a VM the agent cannot authenticate in.
 
-## Current gap
+## How the work disk is found
 
-The transitional `ext4kit create` CLI does not write a volume label, and
-does not print the filesystem UUID. The VMM child therefore reads
-`image_uuid` from the ext4kit tracking sidecar and puts it in
-`sluice.work_uuid`; the label is left at the guest's `sluice-work`
-default but never matches. When the ext4kit library's create result
-exposes `fs_uuid` (and `volume_label`), `new` records the value in
-`sandbox.toml` and the sidecar read goes away. As a diagnostic, the guest
-prints every inspected device and its label when no match is found.
+ext4kit writes no volume label, so the guest is told the filesystem UUID
+instead: `new` records the UUID from ext4kit's create report in
+`sandbox.toml`, and `start` puts it in `sluice.work_uuid`. The label is
+left at the guest's `sluice-work` default and never matches. As a
+diagnostic, the guest prints every inspected device and its label when no
+match is found.

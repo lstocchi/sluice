@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::ext4kit::{
-    Ext4kitCli, Ext4kitImagePuller, Ext4kitSnapshotter, ImagePuller, Snapshotter, WorkDiskBuilder,
+    Ext4kitImagePuller, Ext4kitSnapshotter, Ext4kitWorkDisk, ImagePuller, Snapshotter,
+    WorkDiskBuilder,
 };
 use crate::paths::SluiceHome;
 use crate::secrets::{SecretStore, open_store};
@@ -38,7 +39,7 @@ impl Context {
         let home = SluiceHome::discover(home_override)?;
         let config = Config::load(&home)?;
         let store = SandboxStore::new(home.clone());
-        let ext4kit = Box::new(Ext4kitCli::from_env());
+        let ext4kit = Box::new(Ext4kitWorkDisk::new());
         let images = Box::new(Ext4kitImagePuller::from_env());
         let secrets = open_store(&home);
         let supervisor = Box::new(LocalProbe::new(home.clone()));

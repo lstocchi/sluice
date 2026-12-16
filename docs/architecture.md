@@ -50,17 +50,17 @@ which libkrun bridges to the unix socket the supervisor listens on.
 ## Boundaries
 
 **ext4kit owns the image and its sidecar.** Sluice never walks either
-itself, with one exception: the VMM child reads `image_uuid` from
-`<work>.ext4kit-tracked` to tell the guest which disk to mount, because
-the CLI does not print the UUID yet. When the ext4kit library returns `fs_uuid` from
-`tracked::create`, `new` records it in `sandbox.toml` and the VMM
-child's sidecar read goes away. Snapshotting goes through the ext4kit
-library (`ext4kit::api::snapshot`): the freeze guard has to run in-process
-between the last image read and the ref update. Creating a work disk and
-importing an OCI image still use a temporary CLI adapter until those
-library entry points land. A sync uses `ext4kit::api::capture_working_tree`
-and `ext4kit::api::rebase`; sluice never reimplements their ignore, blob
-limit or line-ending rules. The `WorkDiskBuilder`, `ImagePuller`,
+itself. Creating a work disk goes through `ext4kit::api::create`, which
+returns the filesystem UUID with the rest of its report; `new` records
+that value in `sandbox.toml` and `start` builds `sluice.work_uuid` from
+it, so nothing reads the tracking sidecar for the guest's kernel command
+line. Snapshotting goes through `ext4kit::api::snapshot`: the freeze
+guard has to run in-process between the last image read and the ref
+update. A sync uses `ext4kit::api::capture_working_tree` and
+`ext4kit::api::rebase`; sluice never reimplements their ignore, blob
+limit or line-ending rules. Only importing an OCI image still uses the
+`ext4kit` binary, through `ImagePuller`, because that entry point is not
+part of the library yet. The `WorkDiskBuilder`, `ImagePuller`,
 `Snapshotter`, `WorkingTreeCapture` and `Rebaser` traits are the seams
 that switch without touching the commands.
 

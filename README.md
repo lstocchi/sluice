@@ -62,13 +62,14 @@ lifecycle in [docs/supervisor.md](docs/supervisor.md).
 ## Requirements
 
 - Rust 1.100 (pinned in `rust-toolchain.toml`)
-- [`ext4kit`](https://github.com/redhat-developer/ext4kit), for
-  `sluice new` and `sluice images pull`: until the library's create and
-  OCI-import entry points are available, both run the binary from `PATH`
-  or `SLUICE_EXT4KIT=/path/to/ext4kit`. `sluice snapshot` and `sluice
-  sync` link ext4kit as a library, pinned to a git revision (Cargo.lock
-  records the exact commit), because the freeze guard must run in-process
-  and the capture/rebase operations have no CLI.
+- [`ext4kit`](https://github.com/redhat-developer/ext4kit), linked as a
+  library, pinned to a git revision (Cargo.lock records the exact commit).
+  `sluice new`, `snapshot`, `sync` and `rm` all run in-process: the freeze
+  guard has to sit between the last image read and the ref update, and the
+  capture/rebase operations have no CLI. The `ext4kit` binary is still
+  needed only by `sluice images pull`, from `PATH` or
+  `SLUICE_EXT4KIT=/path/to/ext4kit`, because the OCI import entry point is
+  not part of the library yet.
 - **libkrun 2.0**, linked as the Rust crate, pinned to a git revision
   (Cargo.lock records the exact commit) until libkrun v2 is published,
   the same way krunai tracks it.

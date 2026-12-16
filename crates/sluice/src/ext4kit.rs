@@ -1,13 +1,13 @@
 //! The ext4kit boundary.
 //!
-//! ext4kit is imported as a library. Snapshots run through
-//! `ext4kit::api::snapshot` behind [`Snapshotter`], because the freeze
-//! guard (`before_publish`) has to run in the same process between the last
-//! image read and the ref update. `new` still shells out to `ext4kit create`
-//! through [`Ext4kitCli`], and OCI images are still pulled through
-//! [`Ext4kitImagePuller`], until those library entry points are ready; the
-//! UUID is read from the sidecar for the same reason. These boundaries are
-//! traits, so the commands do not change when the CLI adapters go away.
+//! ext4kit is imported as a library. Work disks are built through
+//! `ext4kit::api::create` behind [`WorkDiskBuilder`] and snapshots run
+//! through `ext4kit::api::snapshot` behind [`Snapshotter`], because the
+//! freeze guard (`before_publish`) has to run in the same process between
+//! the last image read and the ref update. OCI base images are still pulled
+//! through [`Ext4kitImagePuller`], which shells out to `ext4kit create
+//! --from`. These boundaries are traits, so the commands are tested against
+//! fakes without an image or a repository.
 //!
 //! Sluice never reads the image or its sidecar through this boundary; it
 //! only asks for the operation and classifies ext4kit's typed errors and
@@ -38,17 +38,23 @@ pub struct WorkDiskSpec {
     pub include_ignored: bool,
     /// Host folders with their guest-rooted targets (`/work/...`), as
     /// stored in the sandbox state. Each builder maps them to its own
-    /// path space: [`Ext4kitCli`] strips the `/work` mount point with
+    /// path space: [`Ext4kitWorkDisk`] strips the `/work` mount point with
     /// [`image_target`] before handing a target to ext4kit.
     pub folders: Vec<Folder>,
+}
+
+/// What one work-disk build produced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatedWorkDisk {
+    /// The filesystem UUID, 32 lower-case hex digits: the form the guest
+    /// compares against `sluice.work_uuid`.
+    pub work_uuid: String,
 }
 
 /// The work-disk operations sluice needs from ext4kit.
 ///
 /// A trait rather than direct calls so every command can be exercised
-/// against a fake without a filesystem image, and so the temporary CLI
-/// adapter can be replaced by the library API without touching the
-/// commands.
+/// against a fake without a filesystem image.
 pub trait WorkDiskBuilder: Send + Sync {
     /// A cheap preflight before any state is created: can the builder run?
     fn check(&self) -> Result<()> {
@@ -56,7 +62,7 @@ pub trait WorkDiskBuilder: Send + Sync {
     }
 
     /// Creates the image, the tracked sidecar and the base refs.
-    fn create(&self, spec: &WorkDiskSpec) -> Result<()>;
+    fn create(&self, spec: &WorkDiskSpec) -> Result<CreatedWorkDisk>;
 }
 
 /// Lets tests keep a handle to a fake after it has been boxed as a trait
@@ -66,7 +72,7 @@ impl<T: WorkDiskBuilder + ?Sized> WorkDiskBuilder for std::sync::Arc<T> {
         (**self).check()
     }
 
-    fn create(&self, spec: &WorkDiskSpec) -> Result<()> {
+    fn create(&self, spec: &WorkDiskSpec) -> Result<CreatedWorkDisk> {
         (**self).create(spec)
     }
 }
@@ -83,6 +89,10 @@ impl<T: WorkDiskBuilder + ?Sized> WorkDiskBuilder for std::sync::Arc<T> {
 /// A target outside `/work` is returned unchanged. The suffix must start
 /// with `/` for the same reason: `"/workspace"` also begins with `"/work"`,
 /// and stripping blindly would turn it into the relative path `"space"`.
+///
+/// Validated targets are strictly below `/work`
+/// ([`require_work_target`](crate::util::require_work_target)), so the
+/// result names an entry below the image root, as `HostPath::at` requires.
 #[must_use]
 pub fn image_target(guest_target: &str) -> &str {
     match guest_target.strip_prefix("/work") {
@@ -92,37 +102,74 @@ pub fn image_target(guest_target: &str) -> &str {
     }
 }
 
-/// The temporary CLI adapter used until ext4kit's tracked API lands.
-#[derive(Clone, Debug)]
-pub struct Ext4kitCli {
-    program: PathBuf,
-}
+/// The library-backed work-disk builder: `ext4kit::api::create` in this
+/// process. It needs no ext4kit binary, and the filesystem UUID comes back
+/// in the typed report instead of being read from the sidecar afterwards.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4kitWorkDisk;
 
-impl Ext4kitCli {
+impl Ext4kitWorkDisk {
     #[must_use]
-    pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self {
-            program: program.into(),
-        }
-    }
-
-    /// Uses `$SLUICE_EXT4KIT` when set, otherwise `ext4kit` from `PATH`.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let program = std::env::var_os("SLUICE_EXT4KIT")
-            .filter(|value| !value.is_empty())
-            .map_or_else(|| PathBuf::from("ext4kit"), PathBuf::from);
-        Self::new(program)
-    }
-
-    /// Runs `ext4kit create --help` as a preflight, so a missing or broken
-    /// ext4kit fails before `new` creates any state.
-    fn check_available(&self) -> Result<()> {
-        check_program(&self.program)
+    pub fn new() -> Self {
+        Self
     }
 }
 
-/// The preflight shared by the work-disk builder and the image puller.
+impl WorkDiskBuilder for Ext4kitWorkDisk {
+    fn create(&self, spec: &WorkDiskSpec) -> Result<CreatedWorkDisk> {
+        use ext4kit::api::{CreateOptions, HostPath, TrackingOptions};
+        let options = CreateOptions {
+            // Folder targets are final guest paths: the folder's contents,
+            // its `.git` included, must sit *at* the target. `HostPath::at`
+            // names exactly that path; `HostPath::new` would append the
+            // host directory's basename one level below it.
+            host_paths: spec
+                .folders
+                .iter()
+                .map(|folder| {
+                    HostPath::at(
+                        std::path::Path::new(&folder.host),
+                        image_target(&folder.target),
+                    )
+                })
+                .collect(),
+            size_mib: Some(u64::from(spec.size_mib)),
+            tracking: Some(TrackingOptions {
+                label: Some(spec.label.clone()),
+                include_ignored: spec.include_ignored,
+                allow_untracked: false,
+            }),
+            events: Some(std::sync::Arc::new(PrintWarnings)),
+            ..CreateOptions::default()
+        };
+        // ext4kit keeps the typed error and its chain; sluice's commands
+        // only print it, and `new` rules out the half-built image with its
+        // rollback, so no extra classification is needed here.
+        let report = ext4kit::api::create(&spec.image, &options)
+            .map_err(|error| anyhow::anyhow!("{}", error.chain()))?;
+        // `sandbox.toml` refuses a malformed UUID on save too; checking it
+        // here names ext4kit as the side that broke the contract.
+        let work_uuid = report.fs_uuid_hex();
+        crate::state::validate_work_uuid(&work_uuid)
+            .context("ext4kit returned an unexpected filesystem UUID")?;
+        Ok(CreatedWorkDisk { work_uuid })
+    }
+}
+
+/// Prints the warnings a work-disk create reports to stderr, as the
+/// `ext4kit` CLI used to do. Some mean a folder is not tracked, which the
+/// user has to know before relying on `sync` or snapshots. Phases are not
+/// shown: the CLI shows them only with `--verbose`, apart from the base
+/// image pull, which a work disk never does.
+struct PrintWarnings;
+
+impl ext4kit::api::Events for PrintWarnings {
+    fn warning(&self, warning: &ext4kit::api::Warning) {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// The preflight the image puller uses before a registry or engine import.
 fn check_program(program: &std::path::Path) -> Result<()> {
     let output = Command::new(program)
         .args(["create", "--help"])
@@ -142,52 +189,6 @@ fn check_program(program: &std::path::Path) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// The filesystem UUID written by `ext4kit create --track`, as the guest
-/// needs it on the kernel command line.
-///
-/// It is 32 lower-case hex digits, the compact form `blkid` prints as
-/// `8-4-4-4-12` after hyphenation. The guest's superblock reader produces
-/// the same compact form and compares `sluice.work_uuid` against it after
-/// stripping any hyphens, so no hyphenated form is passed around.
-///
-/// Sluice otherwise never reads the sidecar. When the ext4kit library
-/// returns `fs_uuid` from `tracked::create`, this function goes away and
-/// `new` records the value in `sandbox.toml`. Until then the sidecar is
-/// the only place the UUID exists: the CLI does not print it, and reading
-/// the image is ext4kit's job.
-pub fn tracked_image_uuid(sidecar: &std::path::Path) -> Result<String> {
-    let text = std::fs::read_to_string(sidecar).with_context(|| {
-        format!(
-            "cannot read {}; the work disk must be created with `ext4kit create --track`",
-            sidecar.display()
-        )
-    })?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not a valid tracking sidecar", sidecar.display()))?;
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    if version > 1 {
-        bail!(
-            "{} has sidecar version {version}; this sluice understands version 1",
-            sidecar.display()
-        );
-    }
-    let uuid = value
-        .get("image_uuid")
-        .and_then(serde_json::Value::as_str)
-        .with_context(|| format!("{} has no image_uuid", sidecar.display()))?;
-    let uuid = uuid.replace('-', "").to_ascii_lowercase();
-    if uuid.len() != 32 || !uuid.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!(
-            "{} records an invalid image_uuid: {uuid:?}",
-            sidecar.display()
-        );
-    }
-    Ok(uuid)
 }
 
 /// What one repository's snapshot did.
@@ -926,49 +927,6 @@ impl ImagePuller for Ext4kitImagePuller {
     }
 }
 
-impl WorkDiskBuilder for Ext4kitCli {
-    fn check(&self) -> Result<()> {
-        self.check_available()
-    }
-
-    fn create(&self, spec: &WorkDiskSpec) -> Result<()> {
-        let mut command = Command::new(&self.program);
-        command.arg("create");
-        for folder in &spec.folders {
-            command
-                .arg("--add")
-                .arg(format!("{}:{}", folder.host, image_target(&folder.target)));
-        }
-        command
-            .arg("--track")
-            .arg("--label")
-            .arg(&spec.label)
-            .arg("--size")
-            .arg(spec.size_mib.to_string());
-        if spec.include_ignored {
-            command.arg("--include-ignored");
-        }
-        command
-            .arg(&spec.image)
-            .stdin(Stdio::null())
-            // Progress goes straight to the user's terminal; sluice adds
-            // only the final summary.
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        let status = command.status().with_context(|| {
-            format!(
-                "cannot run ext4kit ({}); install it or set SLUICE_EXT4KIT",
-                self.program.display()
-            )
-        })?;
-        if !status.success() {
-            bail!("ext4kit create failed with {status}; the sandbox was not created");
-        }
-        Ok(())
-    }
-}
-
 /// A builder that records requests and writes a placeholder image, so
 /// command tests need neither ext4kit nor a real ext4 filesystem.
 #[cfg(test)]
@@ -1051,16 +1009,23 @@ impl ImagePuller for FakeImagePuller {
     }
 }
 
+/// The UUID a [`FakeWorkDiskBuilder`] reports, so tests can assert what was
+/// stored without reading an image.
+#[cfg(test)]
+pub const FAKE_WORK_UUID: &str = "0123456789abcdef0123456789abcdef";
+
 #[cfg(test)]
 impl WorkDiskBuilder for FakeWorkDiskBuilder {
-    fn create(&self, spec: &WorkDiskSpec) -> Result<()> {
+    fn create(&self, spec: &WorkDiskSpec) -> Result<CreatedWorkDisk> {
         self.calls.lock().unwrap().push(spec.clone());
         if let Some(message) = &self.fail_with {
             bail!("{message}");
         }
         std::fs::write(&spec.image, b"fake ext4 image")
             .with_context(|| format!("cannot write {}", spec.image.display()))?;
-        Ok(())
+        Ok(CreatedWorkDisk {
+            work_uuid: FAKE_WORK_UUID.to_owned(),
+        })
     }
 }
 
@@ -1190,16 +1155,89 @@ mod tests {
             }],
         };
         let builder = FakeWorkDiskBuilder::new();
-        builder.create(&spec).unwrap();
+        let created = builder.create(&spec).unwrap();
         assert_eq!(builder.calls(), vec![spec]);
         assert_eq!(std::fs::read(image).unwrap(), b"fake ext4 image");
+        assert_eq!(created.work_uuid, FAKE_WORK_UUID);
+        // The stored form is what the kernel command line and the guest's
+        // superblock reader compare: 32 lower-case hex digits.
+        assert_eq!(created.work_uuid.len(), 32);
+        assert!(
+            created
+                .work_uuid
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        );
     }
 
+    /// The real adapter, on a real repository: a folder must sit *at* its
+    /// target, not one basename level below it, so `sluice sync` finds
+    /// `<target>/.git` in the guest.
     #[test]
-    fn a_missing_ext4kit_names_the_environment_variable() {
-        let builder = Ext4kitCli::new("definitely-not-ext4kit");
-        let error = builder.check_available().unwrap_err().to_string();
-        assert!(error.contains("SLUICE_EXT4KIT"), "{error}");
+    fn the_library_builder_puts_a_folder_at_its_final_image_path() {
+        use crate::repo::tests::{commit_file, init_repo};
+        use crate::util::normalize_host_path;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(&temp.path().join("repo"));
+        commit_file(&repo, "a.txt", b"a\n");
+        let host = normalize_host_path(&repo).unwrap();
+        let image = temp.path().join("work.img");
+        let spec = WorkDiskSpec {
+            image: image.clone(),
+            size_mib: 64,
+            label: "demo-3f9a1c".to_owned(),
+            include_ignored: false,
+            folders: vec![Folder {
+                host: host.clone(),
+                target: "/work/src".to_owned(),
+                repo: host,
+            }],
+        };
+
+        let created = Ext4kitWorkDisk::new()
+            .create(&spec)
+            .expect("the work image is created");
+        assert_eq!(created.work_uuid.len(), 32);
+        assert!(
+            created
+                .work_uuid
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        );
+
+        // `/src` holds the repository tree, `.git` included; the host
+        // directory's basename never becomes a level of its own.
+        let builder = ext4kit::ext4::Ext4ImageBuilder::open(&image).expect("the image reopens");
+        let src = builder
+            .resolve_directory("/src")
+            .expect("the image resolves")
+            .expect("the folder sits at its target");
+        let entries: std::collections::HashSet<String> = builder
+            .directory_entries(src)
+            .expect("the folder lists")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for expected in ["a.txt", ".git"] {
+            assert!(
+                entries.contains(expected),
+                "missing {expected} in {entries:?}"
+            );
+        }
+        assert!(
+            builder.resolve_directory("/repo").unwrap().is_none(),
+            "the host basename must not appear"
+        );
+
+        // The tracking sidecar maps the folder's target to the repository
+        // root, so a snapshot covers the whole repository.
+        let mut sidecar = image.into_os_string();
+        sidecar.push(".ext4kit-tracked");
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(sidecar).unwrap()).unwrap();
+        assert_eq!(record["mappings"][0]["image"], "/src");
+        assert_eq!(record["mappings"][0]["repo_relative"], "");
     }
 
     #[test]
@@ -1208,6 +1246,9 @@ mod tests {
         // relative to the image root.
         assert_eq!(image_target("/work/src"), "/src");
         assert_eq!(image_target("/work/a/b"), "/a/b");
+        // Validation refuses the bare mount point; if one slips through it
+        // names the image root, which ext4kit refuses, rather than landing
+        // silently at /work/work.
         assert_eq!(image_target("/work"), "/");
         // Not validated targets, but the mapping must not invent a path:
         // "/workspace" shares the "/work" prefix yet is already the image
@@ -1215,33 +1256,6 @@ mod tests {
         assert_eq!(image_target("/other"), "/other");
         assert_eq!(image_target("/workspace"), "/workspace");
         assert_eq!(image_target("/workflow/src"), "/workflow/src");
-    }
-
-    #[test]
-    fn the_tracked_uuid_is_normalized_and_validated() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let sidecar = temp.path().join("work.img.ext4kit-tracked");
-        std::fs::write(
-            &sidecar,
-            r#"{"version":1,"image_uuid":"6F1C-2A3B-4C5D-6E7F-8091-A2B3C4D5E6F7"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            tracked_image_uuid(&sidecar).unwrap(),
-            "6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7"
-        );
-
-        std::fs::write(&sidecar, r#"{"version":2,"image_uuid":"00"}"#).unwrap();
-        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
-        assert!(error.contains("version 2"), "{error}");
-
-        std::fs::write(&sidecar, r#"{"version":1}"#).unwrap();
-        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
-        assert!(error.contains("no image_uuid"), "{error}");
-
-        std::fs::remove_file(&sidecar).unwrap();
-        let error = tracked_image_uuid(&sidecar).unwrap_err().to_string();
-        assert!(error.contains("--track"), "{error}");
     }
 
     #[test]

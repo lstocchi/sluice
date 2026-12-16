@@ -205,7 +205,8 @@ fn ext4kit_check(ctx: &Context) -> Check {
         (Ok(()), Ok(())) => Check::new(
             "ext4kit",
             Status::Ok,
-            "create and OCI import are available (set SLUICE_EXT4KIT to override)",
+            "image creation is linked in; the OCI import binary is on PATH (set \
+             SLUICE_EXT4KIT to override)",
         ),
         (Err(error), _) | (_, Err(error)) => {
             Check::new("ext4kit", Status::Fail, format!("{error:#}"))

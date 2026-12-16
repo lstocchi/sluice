@@ -82,13 +82,17 @@ pub fn normalize_image_path(path: &str) -> Result<String> {
     })
 }
 
-/// Rejects a normalized image target outside `/work`, where the guest
-/// mounts the work disk. Both `new` and `sandbox.toml` validation call
-/// this after [`normalize_image_path`], so a hand-edited state file cannot
-/// map a folder outside the work disk.
+/// Rejects a normalized image target that is not strictly below `/work`,
+/// where the guest mounts the work disk. Both `new` and `sandbox.toml`
+/// validation call this after [`normalize_image_path`], so a hand-edited
+/// state file cannot map a folder outside the work disk.
+///
+/// `/work` itself is refused: it is the work image's root, which holds
+/// `lost+found` and is the filesystem rather than an entry a folder can
+/// become, so ext4kit's exact targets (`HostPath::at`) cannot name it.
 pub fn require_work_target(target: &str) -> Result<()> {
-    if target != "/work" && !target.starts_with("/work/") {
-        bail!("folder target must be inside /work: {target}");
+    if target.strip_prefix("/work/").is_none_or(str::is_empty) {
+        bail!("folder target must be a path below /work, such as /work/src: {target}");
     }
     Ok(())
 }
@@ -380,9 +384,10 @@ mod tests {
 
     #[test]
     fn work_targets_are_confined_to_slash_work() {
-        assert!(require_work_target("/work").is_ok());
         assert!(require_work_target("/work/src").is_ok());
-        for outside in ["/", "/etc", "/workflow"] {
+        assert!(require_work_target("/work/a/b").is_ok());
+        // The mount point is the image root, not a folder target.
+        for outside in ["/", "/work", "/work/", "/etc", "/workflow"] {
             assert!(require_work_target(outside).is_err(), "{outside}");
         }
     }

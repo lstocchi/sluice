@@ -307,10 +307,22 @@ mod tests {
     }
 
     #[test]
-    fn the_vmm_child_refuses_a_work_disk_without_tracking_data() {
+    fn the_vmm_child_refuses_a_sandbox_without_a_work_uuid() {
         let fixture = fixture_with_sandbox("demo");
+        // A state file that predates the recorded UUID, or one hand-edited
+        // to drop it, must fail before libkrun boots: the guest has to
+        // recognize the filesystem it formats.
+        let path = fixture.home.sandbox_toml("demo");
+        let text = fs::read_to_string(&path).unwrap();
+        let without = text
+            .lines()
+            .filter(|line| !line.starts_with("work_uuid"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, without).unwrap();
+
         let error = run_vmm(&fixture.ctx, "demo", false).unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("--track"), "{text}");
+        assert!(text.contains("work_uuid"), "{text}");
     }
 }
