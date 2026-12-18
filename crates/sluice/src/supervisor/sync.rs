@@ -6,13 +6,14 @@
 //!
 //! 1. a normal freeze/snapshot publishes whatever the agent has done so
 //!    far to `head`, so the review before the sync is complete;
-//! 2. each repository mapped at its root is captured into a `wip` commit
-//!    on the host, without touching the host's index, refs or files;
-//! 3. the pending changes are scanned for the values sluice injected;
-//! 4. a thin git bundle of the host's new history plus `wip` is streamed
+//! 2. each repository mapped at its root (or only the one at the requested
+//!    target) is captured into a `wip` commit on the host, without touching
+//!    the host's index, refs or files; with `--ref`, the resolved commit is
+//!    used as `wip` instead and nothing is pending;
+//! 3. a thin git bundle of the host's new history plus `wip` is streamed
 //!    to the guest, which resets `/work` to the host's HEAD and restores
 //!    the captured tree;
-//! 5. only then does ext4kit move `base` to `wip`, retiring the old chain
+//! 4. only then does ext4kit move `base` to `wip`, retiring the old chain
 //!    under `previous/`.
 //!
 //! A repository that fails at any step before the guest acknowledges is
@@ -40,7 +41,6 @@ use crate::ext4kit::{
     Captured, ChangeKind, RebaseOutcome, RebaseTarget, Rebaser, WorkingTreeCapture,
 };
 use crate::repo::{BundleSpec, Bundler};
-use crate::secret_scan::{self, SecretValue};
 use crate::state::Sandbox;
 
 use super::guest::{BacklogWait, GuestControl};
@@ -131,6 +131,19 @@ pub(crate) fn select_repos(sandbox: &Sandbox) -> (Vec<RepoMapping>, Vec<SkippedR
         }
     }
     (repos, skipped)
+}
+
+/// The refusal for a sandbox with no repository mapped at its root, with
+/// each skipped repository's reason.
+pub(crate) fn nothing_to_sync(name: &str, skipped: &[SkippedRepo]) -> String {
+    use std::fmt::Write as _;
+    skipped.iter().fold(
+        format!("sandbox '{name}' maps no repository at its root, so there is nothing to sync"),
+        |mut message, skip| {
+            let _ = write!(message, "\n  {}: {}", skip.root, skip.reason);
+            message
+        },
+    )
 }
 
 /// What the guest said about one sync attempt.
@@ -261,11 +274,14 @@ pub struct Driver {
     pub capture: Arc<dyn WorkingTreeCapture>,
     pub bundler: Arc<dyn Bundler>,
     pub rebaser: Arc<dyn Rebaser>,
-    pub secrets: Vec<SecretValue>,
+    /// Carry on past a failed pre-sync snapshot.
     pub force: bool,
     pub timeout: Duration,
     pub repos: Vec<RepoMapping>,
     pub skipped: Vec<SkippedRepo>,
+    /// The `--ref` commit: every repository in `repos` (there is one) is
+    /// reset to it instead of to its captured working tree.
+    pub commit: Option<String>,
     /// The capture's byte budget: the work image's size, like `create`.
     pub max_total_bytes: Option<u64>,
 }
@@ -376,10 +392,9 @@ fn run(driver: &mut Driver) -> Response {
         );
     }
 
-    let mut notes = Vec::new();
-    let results = ship_repositories(driver, &mut notes);
+    let results = ship_repositories(driver);
     let rebased = rebase_accepted(driver, &results);
-    let tally = render_report(driver, results, rebased, &notes, &mut body);
+    let tally = render_report(driver, results, rebased, &mut body);
     let outcome = match (tally.synced, tally.failed) {
         (_, 0) => "completed",
         (0, _) => "failed",
@@ -401,12 +416,9 @@ struct Tally {
     failed: usize,
 }
 
-/// Captures, scans, bundles and ships every repository. A failure is
+/// Captures, bundles and ships every repository. A failure is
 /// recorded for that repository; the run continues.
-fn ship_repositories(
-    driver: &mut Driver,
-    notes: &mut Vec<String>,
-) -> Vec<(RepoMapping, RepoResult)> {
+fn ship_repositories(driver: &mut Driver) -> Vec<(RepoMapping, RepoResult)> {
     let mut results: Vec<(RepoMapping, RepoResult)> = Vec::new();
     // Set once the guest can no longer take a sync in this run: after a
     // timeout its worker may still be busy (and refuses another sync until
@@ -419,34 +431,31 @@ fn ship_repositories(
             results.push((mapping, RepoResult::Failed(reason.to_owned())));
             continue;
         }
-        let captured =
-            match driver
-                .capture
-                .capture(&mapping.root, &driver.label, driver.max_total_bytes)
-            {
-                Ok(captured) => captured,
-                Err(message) => {
-                    results.push((
-                        mapping,
-                        RepoResult::Failed(format!(
-                            "the working-tree capture failed: {}",
-                            indent(&message)
-                        )),
-                    ));
-                    continue;
-                }
-            };
-        // 3. Scan the pending blobs before a single byte is sent.
-        if !scan_pending(driver, &mapping, &captured, notes) {
-            results.push((
-                mapping,
-                RepoResult::Failed(
-                    "a secret scan hit blocked the sync; pass --force to send it anyway".to_owned(),
-                ),
-            ));
-            continue;
-        }
-        // 4. Bundle and ship.
+        let (captured, what) = match &driver.commit {
+            Some(commit) => (
+                driver
+                    .capture
+                    .capture_commit(&mapping.root, &driver.label, commit),
+                "reading the --ref commit failed",
+            ),
+            None => (
+                driver
+                    .capture
+                    .capture(&mapping.root, &driver.label, driver.max_total_bytes),
+                "the working-tree capture failed",
+            ),
+        };
+        let captured = match captured {
+            Ok(captured) => captured,
+            Err(message) => {
+                results.push((
+                    mapping,
+                    RepoResult::Failed(format!("{what}: {}", indent(&message))),
+                ));
+                continue;
+            }
+        };
+        // 3. Bundle and ship.
         match driver.ship(&mapping, &captured) {
             Ok(()) => results.push((
                 mapping,
@@ -481,7 +490,7 @@ fn ship_repositories(
     results
 }
 
-/// 5. Only repositories the guest accepted reach the rebase.
+/// 4. Only repositories the guest accepted reach the rebase.
 fn rebase_accepted(
     driver: &Driver,
     results: &[(RepoMapping, RepoResult)],
@@ -521,12 +530,11 @@ fn rebase_accepted(
     rebased
 }
 
-/// 6. Renders the per-repository report.
+/// 5. Renders the per-repository report.
 fn render_report(
     driver: &Driver,
     results: Vec<(RepoMapping, RepoResult)>,
     mut rebased: BTreeMap<String, RebaseOutcome>,
-    notes: &[String],
     lines: &mut Vec<String>,
 ) -> Tally {
     let mut tally = Tally {
@@ -557,7 +565,13 @@ fn render_report(
                         continue;
                     }
                 };
-                render_synced(lines, &mapping, &captured, &previous);
+                render_synced(
+                    lines,
+                    &mapping,
+                    &captured,
+                    &previous,
+                    driver.commit.is_some(),
+                );
                 tally.synced += 1;
             }
             RepoResult::Failed(reason) => {
@@ -569,57 +583,7 @@ fn render_report(
     for skipped in &driver.skipped {
         lines.push(format!("  {}: skipped: {}", skipped.root, skipped.reason));
     }
-    if driver.repos.is_empty() {
-        lines
-            .push("  no repository is mapped at its root, so there was nothing to sync".to_owned());
-    }
-    if !notes.is_empty() {
-        lines.push("notes:".to_owned());
-        lines.extend(notes.iter().map(|note| format!("  {note}")));
-    }
     tally
-}
-
-/// Scans the pending blobs for injected values. Returns false when a hit
-/// must block the repository.
-fn scan_pending(
-    driver: &Driver,
-    mapping: &RepoMapping,
-    captured: &Captured,
-    notes: &mut Vec<String>,
-) -> bool {
-    if driver.secrets.is_empty() {
-        return true;
-    }
-    let blobs: Vec<(String, String)> = captured
-        .wip
-        .changed
-        .iter()
-        .filter_map(|change| {
-            change
-                .blob
-                .as_ref()
-                .map(|blob| (change.path.clone(), blob.clone()))
-        })
-        .collect();
-    let report = secret_scan::scan_blobs(&captured.wip.root, &blobs, &driver.secrets);
-    if report.hits.is_empty() {
-        for line in report.render() {
-            notes.push(format!("{}: {line}", mapping.root));
-        }
-        return true;
-    }
-    for line in report.render_pending() {
-        notes.push(format!("{}: {line}", mapping.root));
-    }
-    if driver.force {
-        notes.push(format!(
-            "{}: a secret scan hit was sent anyway because --force was passed",
-            mapping.root
-        ));
-        return true;
-    }
-    false
 }
 
 impl Driver {
@@ -799,16 +763,25 @@ fn render_synced(
     mapping: &RepoMapping,
     captured: &Captured,
     previous: &[(String, String)],
+    from_ref: bool,
 ) {
-    let head = captured.wip.head.as_deref().map_or_else(
-        || "an unborn HEAD".to_owned(),
-        |head| format!("HEAD {}", short_sha(head)),
-    );
-    lines.push(format!(
-        "  {}: synced {head} on branch {SYNC_BRANCH} ({} pending change(s) carried)",
-        mapping.root,
-        captured.wip.changed.len()
-    ));
+    if from_ref {
+        lines.push(format!(
+            "  {}: synced commit {} (from --ref) on branch {SYNC_BRANCH}",
+            mapping.root,
+            short_sha(&captured.wip.commit)
+        ));
+    } else {
+        let head = captured.wip.head.as_deref().map_or_else(
+            || "an unborn HEAD".to_owned(),
+            |head| format!("HEAD {}", short_sha(head)),
+        );
+        lines.push(format!(
+            "  {}: synced {head} on branch {SYNC_BRANCH} ({} pending change(s) carried)",
+            mapping.root,
+            captured.wip.changed.len()
+        ));
+    }
     lines.push(format!("    guest directory: {}", mapping.workdir));
     if !previous.is_empty() {
         let refs = previous

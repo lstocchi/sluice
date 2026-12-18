@@ -121,6 +121,44 @@ pub fn base_for_label(repo: &Path, label: &str) -> Result<String> {
     Ok(sha)
 }
 
+/// The full id of the commit `rev` names in `repo`: a SHA, tag, branch or
+/// any revision git understands. A rev that does not name a commit (a tree,
+/// a blob, nothing) is refused.
+pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String> {
+    if rev.is_empty() {
+        bail!("--ref must not be empty");
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"))
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run git in {}", repo.display()))?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || sha.is_empty() {
+        bail!("--ref {rev:?} does not name a commit in {}", repo.display());
+    }
+    Ok(sha)
+}
+
+/// Whether `commit` is a full hex id of a commit object in `repo`.
+pub fn is_commit(repo: &Path, commit: &str) -> Result<bool> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", "--end-of-options"])
+        .arg(format!("{commit}^{{commit}}"))
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run git in {}", repo.display()))?;
+    Ok(output.status.success())
+}
+
 /// One bundle to build for a sync.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundleSpec {
@@ -556,6 +594,31 @@ pub(crate) mod tests {
             .to_string();
         assert!(error.contains("no tracked base"), "{error}");
         assert!(error.contains("refs/ext4kit/other-000000/base"), "{error}");
+    }
+
+    #[test]
+    fn only_a_full_hex_commit_id_is_a_commit() {
+        let temp = TempDir::new().unwrap();
+        let repo = init_repo(&temp.path().join("repo"));
+        let head = head_sha(&repo);
+        let tree = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD^{tree}"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert!(is_commit(&repo, &head).unwrap());
+        assert!(!is_commit(&repo, &tree).unwrap(), "a tree is not a commit");
+        assert!(!is_commit(&repo, &"0".repeat(40)).unwrap(), "a missing id");
+        assert!(!is_commit(&repo, &head[..12]).unwrap(), "an abbreviated id");
+        assert!(!is_commit(&repo, "HEAD").unwrap(), "a revision, not an id");
+        assert!(!is_commit(&repo, &format!("-{}", &head[1..])).unwrap());
     }
 
     #[test]

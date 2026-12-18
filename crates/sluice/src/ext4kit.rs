@@ -438,6 +438,11 @@ pub trait WorkingTreeCapture: Send + Sync {
         label: &str,
         max_total_bytes: Option<u64>,
     ) -> Result<Captured, String>;
+
+    /// The `--ref` counterpart of [`capture`](Self::capture): `commit`
+    /// (a full id the CLI resolved) is both the guest's HEAD and its tree,
+    /// so nothing is pending and the host's working tree is not read.
+    fn capture_commit(&self, repo: &str, label: &str, commit: &str) -> Result<Captured, String>;
 }
 
 impl<T: WorkingTreeCapture + ?Sized> WorkingTreeCapture for std::sync::Arc<T> {
@@ -448,6 +453,10 @@ impl<T: WorkingTreeCapture + ?Sized> WorkingTreeCapture for std::sync::Arc<T> {
         max_total_bytes: Option<u64>,
     ) -> Result<Captured, String> {
         (**self).capture(repo, label, max_total_bytes)
+    }
+
+    fn capture_commit(&self, repo: &str, label: &str, commit: &str) -> Result<Captured, String> {
+        (**self).capture_commit(repo, label, commit)
     }
 }
 
@@ -559,6 +568,34 @@ impl WorkingTreeCapture for Ext4kitCapture {
             expected_base,
         })
     }
+
+    fn capture_commit(&self, repo: &str, label: &str, commit: &str) -> Result<Captured, String> {
+        let root = std::path::Path::new(repo);
+        let expected_base =
+            crate::repo::base_for_label(root, label).map_err(|error| format!("{error:#}"))?;
+        if !crate::repo::is_commit(root, commit).map_err(|error| format!("{error:#}"))? {
+            return Err(format!("{commit} is not a commit in {repo}"));
+        }
+        Ok(commit_captured(repo, commit, expected_base))
+    }
+}
+
+/// The [`Captured`] for a `--ref` sync: the commit is both HEAD and the
+/// tree, so nothing is pending.
+#[must_use]
+pub fn commit_captured(repo: &str, commit: &str, expected_base: String) -> Captured {
+    Captured {
+        wip: Wip {
+            root: repo.to_owned(),
+            head: Some(commit.to_owned()),
+            commit: commit.to_owned(),
+            dirty: false,
+            changed: Vec::new(),
+            left_out: Vec::new(),
+            warnings: Vec::new(),
+        },
+        expected_base,
+    }
 }
 
 /// The library-backed tracking rebase.
@@ -616,6 +653,7 @@ impl Rebaser for Ext4kitRebaser {
 pub struct FakeCapture {
     results: Mutex<std::collections::VecDeque<Result<Captured, String>>>,
     calls: Mutex<Vec<String>>,
+    commit_calls: Mutex<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -638,6 +676,12 @@ impl FakeCapture {
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The `(repo, commit)` pairs `capture_commit` was asked for.
+    #[must_use]
+    pub fn commit_calls(&self) -> Vec<(String, String)> {
+        self.commit_calls.lock().unwrap().clone()
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +702,14 @@ impl WorkingTreeCapture for FakeCapture {
             }
         };
         result.unwrap_or_else(|| Ok(fake_captured(repo)))
+    }
+
+    fn capture_commit(&self, repo: &str, _label: &str, commit: &str) -> Result<Captured, String> {
+        self.commit_calls
+            .lock()
+            .unwrap()
+            .push((repo.to_owned(), commit.to_owned()));
+        Ok(commit_captured(repo, commit, "c".repeat(40)))
     }
 }
 

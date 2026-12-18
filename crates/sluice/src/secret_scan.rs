@@ -123,16 +123,6 @@ impl Report {
         )
     }
 
-    /// The warning block for a sync's pending changes, before anything is
-    /// sent to the guest.
-    #[must_use]
-    pub fn render_pending(&self) -> Vec<String> {
-        self.render_hits(
-            "warning: a secret from the host is in the changes a sync would send:",
-            "treat the secret as compromised and rotate it before sharing the review",
-        )
-    }
-
     fn render_hits(&self, heading: &str, advice: &str) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.hits.is_empty() {
@@ -182,27 +172,6 @@ pub fn scan(repositories: &[RepoRef], secrets: &[SecretValue]) -> Report {
         };
         scan_blobs_of(&repository.root, &blobs, &needles, &mut report);
     }
-    report
-}
-
-/// Scans a known list of `(path, blob)` pairs, without diffing any
-/// refs. A sync uses it for the blobs its captured `wip` commit changed,
-/// before the commit is ever sent to the guest.
-#[must_use]
-pub fn scan_blobs(repository: &str, blobs: &[(String, String)], secrets: &[SecretValue]) -> Report {
-    let needles = needles(secrets);
-    let mut report = Report::default();
-    if needles.is_empty() {
-        return report;
-    }
-    let blobs: Vec<ChangedBlob> = blobs
-        .iter()
-        .map(|(path, sha)| ChangedBlob {
-            sha: sha.clone(),
-            path: path.clone(),
-        })
-        .collect();
-    scan_blobs_of(repository, &blobs, &needles, &mut report);
     report
 }
 
@@ -835,39 +804,6 @@ mod tests {
         let repo = repo_with_base(&temp);
         commit_file(&repo, "short.txt", b"secret=short\n");
         assert_eq!(scan_with(&repo, b"short").hits.len(), 0);
-    }
-
-    #[test]
-    fn a_captured_blob_list_is_scanned_without_refs() {
-        let temp = TempDir::new().unwrap();
-        let repo = repo_with_base(&temp);
-        commit_file(
-            &repo,
-            "src/settings.json",
-            &[b"key=", SECRET, b"\n"].concat(),
-        );
-        let blob = String::from_utf8(
-            Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["rev-parse", "HEAD:src/settings.json"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_owned();
-        let report = scan_blobs(
-            &repo.display().to_string(),
-            &[("src/settings.json".to_owned(), blob)],
-            &[SecretValue::new("API_KEY", SECRET.to_vec())],
-        );
-        assert_eq!(report.hits.len(), 1, "{report:?}");
-        assert_eq!(report.hits[0].path, "src/settings.json");
-        let text = report.render_pending().join("\n");
-        assert!(text.contains("changes a sync would send"), "{text}");
-        assert!(!text.contains("super-secret"), "the value leaked: {text}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ which libkrun bridges to the unix socket the supervisor listens on.
 | `egress` | allowlist validation, regex escaping/anchoring, gvproxy YAML configuration |
 | `repo` | git repository discovery, `refs/ext4kit/<label>` listing, the review diff and the sync bundle (`Bundler`) |
 | `ext4kit` | the `WorkDiskBuilder`, `ImagePuller`, `Snapshotter`, `WorkingTreeCapture` and `Rebaser` boundaries over ext4kit; test fakes |
-| `secret_scan` | the per-snapshot and per-sync scan of blobs for injected secrets |
+| `secret_scan` | the per-snapshot scan of published blobs for injected secrets |
 | `supervisor` | `SupervisorProbe`, the `AF_UNIX` socket, CLI RPC client, lifecycle runtime, gvproxy child, the guest channel, the attach session, the snapshot loop, the sync flow and the VMM child |
 | `terminal` | raw console mode and window size for `sluice attach` (Unix and Windows) |
 | `context` | assembles the real dependencies once per CLI invocation |
@@ -88,9 +88,10 @@ never freezes, so a Ctrl-C cannot leave `/work` frozen. See
 
 **The supervisor owns every sync of a running guest.** `sluice sync` is
 an RPC, serialized with snapshots. The supervisor runs a pre-sync
-snapshot, captures each repository-root mapping on the host, scans the
-pending blobs, streams a git bundle to the guest, and only then rebases
-the tracking chain. A repository that fails before the guest acknowledges
+snapshot, captures each repository-root mapping (or the one requested,
+or uses a `--ref` commit instead of the working tree) on the host,
+streams a git bundle to the guest, and only then rebases the tracking
+chain. A repository that fails before the guest acknowledges
 never reaches the rebase. See [supervisor.md](supervisor.md).
 
 **`rm` owns the final snapshot and the recovery boot.** The VM is already

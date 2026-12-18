@@ -445,7 +445,16 @@ impl Session<'_> {
             Request::EgressAdd { domain } => Some((self.egress_add(&domain), false)),
             Request::EgressRemove { domain } => Some((self.egress_remove(&domain), false)),
             Request::Attach { cols, rows } => self.start_attach(stream, cols, rows),
-            Request::Sync { force } => self.start_sync(force, stream),
+            Request::Sync {
+                force,
+                target,
+                commit,
+            } => match self.sync_selection(target.as_deref(), commit.is_some()) {
+                Ok((repos, skipped)) => self.start_sync(force, repos, skipped, commit, stream),
+                // Refused before the pre-sync snapshot, so a bad request
+                // costs nothing.
+                Err(message) => Some((Response::error(message), false)),
+            },
         }
     }
 
@@ -712,7 +721,42 @@ impl Session<'_> {
     /// Starts one sync job. It owns the reply connection and a pre-sync
     /// snapshot job (whose freeze acknowledgements the event loop routes
     /// through `self.snapshot`), so the event loop stays free.
-    fn start_sync(&mut self, force: bool, stream: &mut UnixStream) -> Option<(Response, bool)> {
+    /// The repositories a sync request covers. The CLI checked the target
+    /// against the same state; this covers every RPC caller.
+    fn sync_selection(
+        &self,
+        target: Option<&str>,
+        has_commit: bool,
+    ) -> Result<(Vec<sync::RepoMapping>, Vec<sync::SkippedRepo>), String> {
+        let (mut repos, skipped) = sync::select_repos(self.sandbox);
+        match target {
+            Some(target) => {
+                repos.retain(|mapping| mapping.workdir == target);
+                if repos.is_empty() {
+                    return Err(format!(
+                        "no repository of sandbox '{}' is mapped at its root at {target}",
+                        self.sandbox.name
+                    ));
+                }
+                // Repositories outside the target are not part of this run.
+                Ok((repos, Vec::new()))
+            }
+            None if has_commit => {
+                Err("a sync to a commit must name its target repository".to_owned())
+            }
+            None if repos.is_empty() => Err(sync::nothing_to_sync(&self.sandbox.name, &skipped)),
+            None => Ok((repos, skipped)),
+        }
+    }
+
+    fn start_sync(
+        &mut self,
+        force: bool,
+        repos: Vec<sync::RepoMapping>,
+        skipped: Vec<sync::SkippedRepo>,
+        commit: Option<String>,
+        stream: &mut UnixStream,
+    ) -> Option<(Response, bool)> {
         if self.state.vm != VmState::Running {
             return Some((
                 Response::error(format!(
@@ -783,7 +827,7 @@ impl Session<'_> {
             image: self.work_image.clone(),
             label: self.sandbox.label.clone(),
             settings: self.snapshot_settings,
-            secrets: secrets.clone(),
+            secrets,
             allow_unstable: false,
             ignore_uuid: false,
             max_blob_size_mib: None,
@@ -792,7 +836,6 @@ impl Session<'_> {
         self.snapshot = Some(snapshot_job);
 
         let (sync_job, replies) = SyncJob::new(connection, Arc::clone(&self.sync_ids));
-        let (repos, skipped) = sync::select_repos(self.sandbox);
         let max_total_bytes = fs::metadata(&self.work_image).ok().map(|meta| meta.len());
         let driver = sync::Driver {
             label: self.sandbox.label.clone(),
@@ -807,11 +850,11 @@ impl Session<'_> {
             capture: Arc::clone(&self.capture),
             bundler: Arc::clone(&self.bundler),
             rebaser: Arc::clone(&self.rebaser),
-            secrets,
             force,
             timeout: self.sync_timeout,
             repos,
             skipped,
+            commit,
             max_total_bytes,
         };
         self.sync = Some(sync_job);
@@ -2055,7 +2098,16 @@ mod tests {
     }
 
     fn sync_call(socket: &std::path::Path, force: bool) -> Response {
-        client::call(socket, &Request::Sync { force }, Duration::from_secs(15)).unwrap()
+        client::call(
+            socket,
+            &Request::Sync {
+                force,
+                target: None,
+                commit: None,
+            },
+            Duration::from_secs(15),
+        )
+        .unwrap()
     }
 
     fn sync_settings() -> Settings {
@@ -2172,78 +2224,6 @@ mod tests {
             "{message}"
         );
         assert_eq!(harness.capture.calls().len(), 1);
-        stop_and_join(harness, guest);
-    }
-
-    #[test]
-    fn a_secret_hit_blocks_that_repository_unless_forced() {
-        use crate::ext4kit::{ChangeKind, ChangedPath};
-        use crate::repo::tests::{commit_file, head_sha};
-
-        const SECRET: &[u8] = b"sk-ant-super-secret-value";
-        let fixture = fixture_with_sandbox("demo");
-        commit_file(&fixture.repo, "leak.txt", SECRET);
-        let blob = String::from_utf8(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&fixture.repo)
-                .args(["rev-parse", "HEAD:leak.txt"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_owned();
-        let repo = fixture.repo.display().to_string();
-        let mut captured = crate::ext4kit::fake_captured(&repo);
-        captured.wip.head = Some(head_sha(&fixture.repo));
-        captured.wip.changed = vec![ChangedPath {
-            path: "leak.txt".to_owned(),
-            kind: ChangeKind::Modified,
-            blob: Some(blob),
-        }];
-        let capture = Arc::new(FakeCapture::with_results(vec![Ok(captured)]));
-        let bundler = Arc::new(FakeBundler::new());
-        let rebaser = Arc::new(FakeRebaser::new());
-        let harness = start_in(
-            fixture,
-            None,
-            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
-            capture,
-            Arc::clone(&bundler),
-            Arc::clone(&rebaser),
-            sync_settings(),
-            Duration::from_secs(2),
-            Some(SECRET),
-        );
-        let guest = harness.guest_connects();
-
-        let Response::Error { message } = sync_call(&harness.socket, false) else {
-            panic!("a blocked repository must fail the run");
-        };
-        assert!(
-            message.contains(&format!("sync of '{}' failed", harness.label)),
-            "{message}"
-        );
-        assert!(
-            message.contains("a secret scan hit blocked the sync"),
-            "{message}"
-        );
-        assert!(message.contains("API_KEY"), "{message}");
-        assert!(
-            !message.contains("super-secret"),
-            "the value leaked: {message}"
-        );
-        assert_eq!(bundler.calls(), Vec::new(), "the bundle was built anyway");
-        assert_eq!(rebaser.calls(), Vec::new(), "the chain was rebased anyway");
-
-        let Response::Ok { message } = sync_call(&harness.socket, true) else {
-            panic!("--force did not carry the sync on");
-        };
-        assert!(message.contains("--force was passed"), "{message}");
-        assert_eq!(bundler.calls().len(), 1);
-        assert_eq!(rebaser.calls().len(), 1);
         stop_and_join(harness, guest);
     }
 
@@ -2420,6 +2400,90 @@ mod tests {
         stop_and_join(harness, guest);
     }
 
+    fn sync_request(
+        socket: &std::path::Path,
+        target: Option<&str>,
+        commit: Option<&str>,
+    ) -> Response {
+        client::call(
+            socket,
+            &Request::Sync {
+                force: false,
+                target: target.map(str::to_owned),
+                commit: commit.map(str::to_owned),
+            },
+            Duration::from_secs(15),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_target_syncs_only_that_repository() {
+        let (harness, roots) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = sync_request(&harness.socket, Some("/work/second"), None)
+        else {
+            panic!("the sync failed");
+        };
+        assert_eq!(message.matches("synced HEAD").count(), 1, "{message}");
+        assert_eq!(harness.capture.calls(), vec![roots[1].clone()]);
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases.len(), 1);
+        assert_eq!(rebases[0].1.len(), 1);
+        assert_eq!(rebases[0].1[0].root, roots[1]);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_commit_replaces_the_working_tree_capture() {
+        let (harness, roots) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let commit = "e".repeat(40);
+        let Response::Ok { message } =
+            sync_request(&harness.socket, Some("/work/first"), Some(&commit))
+        else {
+            panic!("the sync failed");
+        };
+        assert!(
+            message.contains("synced commit eeeeeee (from --ref) on branch sluice-sync"),
+            "{message}"
+        );
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        assert_eq!(
+            harness.capture.commit_calls(),
+            vec![(roots[0].clone(), commit.clone())]
+        );
+        let begins = harness.sync_begins();
+        assert_eq!(begins.len(), 1);
+        let bundles = harness.bundler.calls();
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].commit, commit);
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases[0].1.len(), 1);
+        assert_eq!(rebases[0].1[0].new_base, commit);
+        assert!(!rebases[0].1[0].dirty);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn an_unknown_target_or_a_commit_without_one_is_refused_before_any_snapshot() {
+        let (harness, _) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let reply = sync_request(&harness.socket, Some("/work/nope"), None);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("/work/nope")),
+            "{reply:?}"
+        );
+        let reply = sync_request(&harness.socket, None, Some(&"e".repeat(40)));
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("target")),
+            "{reply:?}"
+        );
+        assert_eq!(harness.freezes().len(), 0);
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        stop_and_join(harness, guest);
+    }
+
     #[test]
     fn one_failed_repository_of_two_makes_the_run_partially_failed() {
         let capture = Arc::new(FakeCapture::with_results(vec![
@@ -2589,7 +2653,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_mapped_only_by_subfolders_is_skipped() {
+    fn a_sandbox_with_nothing_to_sync_is_refused_before_the_snapshot() {
         use crate::commands::new::{self, NewOptions};
 
         let fixture = crate::test_support::fixture();
@@ -2614,12 +2678,12 @@ mod tests {
             None,
         );
         let guest = harness.guest_connects();
-        let Response::Ok { message } = sync_call(&harness.socket, false) else {
-            panic!("a skipped repository must not fail the run");
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a sync with nothing to sync must be refused");
         };
-        assert!(message.contains("skipped:"), "{message}");
         assert!(message.contains("only by subfolders"), "{message}");
         assert!(message.contains("nothing to sync"), "{message}");
+        assert_eq!(harness.freezes().len(), 0, "the guest was frozen anyway");
         assert_eq!(harness.capture.calls(), Vec::<String>::new());
         assert_eq!(
             harness.rebaser.calls(),

@@ -49,7 +49,7 @@ channel (`sluice-proto::rpc`):
 | `Status` | `Status(SandboxStatus)`: VM state, agent state, mappings |
 | `Stop` | `Ok`; the supervisor stops its children, removes the socket and exits |
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
-| `Sync { force }` | `Ok` with the per-repository report, or `Error` when the pre-sync snapshot or any repository failed; `force` carries the run past a failed pre-snapshot or a secret-scan hit |
+| `Sync { force, target, commit }` | `Ok` with the per-repository report, or `Error` when the pre-sync snapshot or any repository failed; `force` carries the run past a failed pre-snapshot; `target` (a normalized `/work/...` directory) restricts the run to the repository mapped there at its root; `commit` (a full id the CLI resolved from `--ref`, which requires `target`) replaces the working-tree capture |
 | `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
 | `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
 | `Attach { cols, rows }` | `Ok`, then `attach::Server` frames (`Output`, `Exit`, `Error`) on the same connection; the client sends `attach::Client` input/resize/detach frames |
@@ -143,24 +143,32 @@ while either runs, the other is refused with a message saying so.
 2. **Repository selection.** Every distinct `folder.repo` with a folder
    whose host path is that repository root is a target, with that
    folder's guest target as the workdir. A repository mapped only by
-   subfolders is skipped with a note.
+   subfolders is skipped with a note. With a `target`, only the
+   repository whose root mapping is at that directory is kept and nothing
+   is reported as skipped. A target that matches none, a `commit` without
+   a target, or a sandbox with no repository mapped at its root is
+   refused before the pre-sync snapshot.
 3. **Capture.** ext4kit turns each host working tree into a `wip` commit
    (tree = working tree, parent = host HEAD) through a throwaway index;
    the host's index, refs and files are untouched. The capture's byte
    budget is the work image's size, like `create`'s baseline. A
-   `BudgetExceeded` fails only that repository.
-4. **Secret scan.** The blobs `wip` changed are read on the host with
-   `git cat-file` and scanned for the values sluice injected. A hit blocks
-   that repository's sync unless `--force` is set; the value is never
-   printed.
-5. **Bundle.** A temporary `refs/sluice/sync/<label>` ref points at `wip`;
+   `BudgetExceeded` fails only that repository. With a `commit`, there is
+   no capture: after checking that the id is a commit in the host
+   repository, it is both the guest's HEAD and `wip` (nothing pending),
+   and the rest of the flow is
+   unchanged — the guest resets `sluice-sync` to it and `base` moves to
+   it.
+   Nothing sent to the guest is scanned: the host is trusted, and the
+   guest already holds every value sluice injects. The guest→host
+   direction is covered by the snapshot scan.
+4. **Bundle.** A temporary `refs/sluice/sync/<label>` ref points at `wip`;
    `git bundle create` includes the host's new history plus `wip`. The
    bundle is thin (`^<expected_base^>`) when `expected_base^` is an
    ancestor of `wip`, and full otherwise (after a branch switch or
    rebase). The ref is deleted on
    every path, and the bundle file is written under the sandbox directory
    and deleted afterwards.
-6. **Guest.** The bundle is streamed in `SyncBegin`/`SyncChunk`/`SyncEnd`
+5. **Guest.** The bundle is streamed in `SyncBegin`/`SyncChunk`/`SyncEnd`
    frames, one repository at a time, with at most a few chunks queued for
    the connection's writer, so a large bundle is never held in memory and
    frames queued behind it (thaws, keystrokes) are not delayed. A reply
@@ -182,14 +190,15 @@ while either runs, the other is refused with a message saying so.
    the remaining repositories are not attempted. The guest's error text is capped at 4 KiB and stripped of
    control characters and escape sequences before it reaches the report;
    no value from a reply is used for a host decision.
-7. **Rebase.** One ext4kit `rebase` call moves each accepted
+6. **Rebase.** One ext4kit `rebase` call moves each accepted
    repository's `base` to `wip` (compare-and-swap against the base read
    before the capture), retires the old `base`/`head` under
    `previous/<timestamp>/`, and updates the sidecar without opening the
    image. Repositories that failed or were skipped at any earlier step
    are not passed in, so their chains stay untouched.
-8. **Report.** Per repository: the synced HEAD (short), the
-   `sluice-sync` branch, how many pending changes were carried, the
+7. **Report.** Per repository: the synced HEAD (short) and how many
+   pending changes were carried, or the synced `--ref` commit, the
+   `sluice-sync` branch, the
    `previous/` refs, files left out for size, or the sanitized failure
    reason. Skipped repositories carry their reason. Agent-created
    untracked files will appear as additions in the next diff; that is

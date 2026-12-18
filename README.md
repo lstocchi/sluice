@@ -153,6 +153,7 @@ sluice egress add demo registry.npmjs.org  # allow until the sandbox stops
 sluice snapshot demo                       # freeze → ext4kit → thaw
 sluice diff demo                           # git diff base..head
 sluice sync demo                           # host branch (and pending changes) → guest
+sluice sync demo app --ref v1.2            # only /work/app, reset to that commit
 sluice stop demo
 sluice rm demo                             # final snapshot, recovery boot if needed
 ```
@@ -207,12 +208,23 @@ is the state the agent should continue from, `sluice sync demo`:
 2. captures the host's working tree — committed and uncommitted changes,
    deletions and untracked non-ignored files — into a temporary `wip`
    commit, without touching the host's index, refs or files;
-3. scans those pending blobs for the values sluice injected (a hit blocks
-   that repository unless `--force` is passed);
-4. sends a git bundle to the running guest, which checks out the fixed
+3. sends a git bundle to the running guest, which checks out the fixed
    `sluice-sync` branch at the host's HEAD and restores the captured tree;
-5. moves `refs/ext4kit/<label>/base` to `wip` and retires the old
+4. moves `refs/ext4kit/<label>/base` to `wip` and retires the old
    `base`/`head` under `previous/<timestamp>/`.
+
+To sync one repository of a sandbox that maps several, name its guest
+directory: `sluice sync demo app` (or `/work/app`, as `sluice inspect`
+lists it). Repositories you do not name are left as they are. A sandbox
+with no repository mapped at its root is refused before anything runs.
+
+To put the guest at a commit other than your checked-out working tree,
+pass `--ref` with any git revision — a SHA, a tag, another branch:
+`sluice sync demo app --ref v1.2`. The revision is resolved on the host,
+your uncommitted changes are ignored, and the guest ends up exactly at
+that commit with nothing pending; the review chain restarts from it. The
+host's checkout is not touched. `--ref` needs the target when the sandbox
+maps more than one repository, including one mapped only by subfolders.
 
 The VM and the agent session keep running, and the guest needs no network
 or credentials. Files the agent created and gitignored paths stay in
@@ -247,7 +259,8 @@ which a working-tree capture can never reproduce.
   injected, in literal, base64 and URL-encoded forms, and warns before
   you review. The scan bounds detection, not the agent's ability to copy
   a secret: rotate anything it reports.
-- A sync scans the pending changes the same way before sending anything,
+- A sync sends the host's content to the guest unscanned: the host is
+  trusted, and the guest already holds every value sluice injects. A sync
   bundles only the temporary `refs/sluice/sync/<label>` ref (never every
   ref), and treats every guest reply as untrusted: it is size-capped and
   stripped of terminal escapes before it reaches the report.
