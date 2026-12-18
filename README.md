@@ -44,7 +44,7 @@ egress allowlist can be inspected and changed with `sluice egress`.
 | `rm` | implemented: final snapshot, recovery boot, surviving-refs report |
 | `images list`, `images pull`, `preflight` | implemented |
 | egress allowlist policy + gvproxy config | implemented; runtime `egress add|rm|ls` via the #687 REST API |
-| ext4kit work-disk creation and OCI import | implemented via the `ext4kit` CLI |
+| ext4kit work-disk creation and OCI import | implemented via the `ext4kit` library |
 | `sluice-guest` (PID 1, channel, freeze lease/watchdog, recover boot) | implemented; runs inside the VM |
 | supervisor, socket RPC, `start`/`stop`/`logs`, gvproxy child | implemented |
 | libkrun 2.0 VMM child (raw disks, vsock, virtio-net, console) | implemented |
@@ -64,12 +64,10 @@ lifecycle in [docs/supervisor.md](docs/supervisor.md).
 - Rust 1.100 (pinned in `rust-toolchain.toml`)
 - [`ext4kit`](https://github.com/redhat-developer/ext4kit), linked as a
   library, pinned to a git revision (Cargo.lock records the exact commit).
-  `sluice new`, `snapshot`, `sync` and `rm` all run in-process: the freeze
-  guard has to sit between the last image read and the ref update, and the
-  capture/rebase operations have no CLI. The `ext4kit` binary is still
-  needed only by `sluice images pull`, from `PATH` or
-  `SLUICE_EXT4KIT=/path/to/ext4kit`, because the OCI import entry point is
-  not part of the library yet.
+  Every image operation runs in-process: `api::create` builds a work disk
+  and imports a base image, `api::snapshot` and `api::rebase` own the
+  review chain, and the freeze guard has to sit between the last image
+  read and the ref update. No `ext4kit` binary is needed.
 - **libkrun 2.0**, linked as the Rust crate, pinned to a git revision
   (Cargo.lock records the exact commit) until libkrun v2 is published,
   the same way krunai tracks it.
@@ -167,11 +165,12 @@ which the guest mounts at `/work`. `/` and `/work` are both refused: each
 names the root of the work disk, and a folder cannot become the
 filesystem root.
 
-`images pull` imports through ext4kit's `create --from`: an image already
-present in a local Podman or Docker engine is used first, otherwise it is
-fetched anonymously from the OCI registry. An import is written to a
-temporary file and renamed into place: an interrupted pull never leaves a
-half image that `new` would copy.
+`images pull` imports through ext4kit's library image import
+(`api::create` with a base image): an image already present in a local
+Podman or Docker engine is used first, otherwise it is fetched anonymously
+from the OCI registry. An import is written to a temporary file and
+renamed into place: an interrupted pull never leaves a half image that
+`new` would copy.
 
 ### Interacting with the agent
 

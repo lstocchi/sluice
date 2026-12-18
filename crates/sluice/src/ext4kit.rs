@@ -1,24 +1,26 @@
 //! The ext4kit boundary.
 //!
-//! ext4kit is imported as a library. Work disks are built through
-//! `ext4kit::api::create` behind [`WorkDiskBuilder`] and snapshots run
-//! through `ext4kit::api::snapshot` behind [`Snapshotter`], because the
-//! freeze guard (`before_publish`) has to run in the same process between
-//! the last image read and the ref update. OCI base images are still pulled
-//! through [`Ext4kitImagePuller`], which shells out to `ext4kit create
-//! --from`. These boundaries are traits, so the commands are tested against
-//! fakes without an image or a repository.
+//! ext4kit is imported as a library. Work disks and base images are built
+//! through `ext4kit::api::create` behind [`WorkDiskBuilder`] and
+//! [`ImagePuller`], and snapshots run through `ext4kit::api::snapshot`
+//! behind [`Snapshotter`], because the freeze guard (`before_publish`) has
+//! to run in the same process between the last image read and the ref
+//! update. No `ext4kit` binary is involved. These boundaries are traits, so
+//! the commands are tested against fakes without an image or a repository.
 //!
 //! Sluice never reads the image or its sidecar through this boundary; it
 //! only asks for the operation and classifies ext4kit's typed errors and
 //! per-repository failures for the retry policy.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use ext4kit::api::Gate;
 use sluice_proto::WORK_MOUNT_POINT;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
+#[cfg(test)]
+use anyhow::bail;
+#[cfg(test)]
+use std::process::Command;
 #[cfg(test)]
 use std::sync::Mutex;
 #[cfg(test)]
@@ -169,28 +171,6 @@ impl ext4kit::api::Events for PrintWarnings {
     fn warning(&self, warning: &ext4kit::api::Warning) {
         eprintln!("warning: {warning}");
     }
-}
-
-/// The preflight the image puller uses before a registry or engine import.
-fn check_program(program: &std::path::Path) -> Result<()> {
-    let output = Command::new(program)
-        .args(["create", "--help"])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| {
-            format!(
-                "cannot run ext4kit ({}); install it or set SLUICE_EXT4KIT",
-                program.display()
-            )
-        })?;
-    if !output.status.success() {
-        bail!(
-            "{} create --help failed with {}",
-            program.display(),
-            output.status
-        );
-    }
-    Ok(())
 }
 
 /// What one repository's snapshot did.
@@ -927,56 +907,52 @@ impl<T: ImagePuller + ?Sized> ImagePuller for std::sync::Arc<T> {
     }
 }
 
-/// The transitional CLI adapter for `ext4kit create --from`.
-#[derive(Clone, Debug)]
-pub struct Ext4kitImagePuller {
-    program: PathBuf,
-}
+/// Imports a base image into a root disk through `ext4kit::api::create`.
+///
+/// `BaseImage::Auto` keeps the old CLI order: an image already present in a
+/// local Podman or Docker engine first, otherwise the OCI registry. Nothing
+/// shells out, so no `ext4kit` binary is needed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ext4kitImagePuller;
 
 impl Ext4kitImagePuller {
     #[must_use]
-    pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self {
-            program: program.into(),
-        }
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// Shows the one progress line an import deserves, plus ext4kit's
+/// warnings. Phases and warnings arrive through the library's event hook.
+struct PrintImport;
+
+impl ext4kit::api::Events for PrintImport {
+    fn warning(&self, warning: &ext4kit::api::Warning) {
+        eprintln!("warning: {warning}");
     }
 
-    /// Uses `$SLUICE_EXT4KIT` when set, otherwise `ext4kit` from `PATH`.
-    #[must_use]
-    pub fn from_env() -> Self {
-        let program = std::env::var_os("SLUICE_EXT4KIT")
-            .filter(|value| !value.is_empty())
-            .map_or_else(|| PathBuf::from("ext4kit"), PathBuf::from);
-        Self::new(program)
+    fn phase(&self, phase: ext4kit::api::Phase) {
+        if phase == ext4kit::api::Phase::Pulling {
+            eprintln!("importing the base image...");
+        }
     }
 }
 
 impl ImagePuller for Ext4kitImagePuller {
     fn check(&self) -> Result<()> {
-        check_program(&self.program)
+        Ok(())
     }
 
     fn pull(&self, image: &str, output: &std::path::Path) -> Result<()> {
-        let status = Command::new(&self.program)
-            .arg("create")
-            .arg("--from")
-            .arg(image)
-            .arg(output)
-            .stdin(Stdio::null())
-            // The import can take minutes; its progress belongs on the
-            // user's terminal rather than in a buffer.
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| {
-                format!(
-                    "cannot run ext4kit ({}); install it or set SLUICE_EXT4KIT",
-                    self.program.display()
-                )
-            })?;
-        if !status.success() {
-            bail!("ext4kit create --from {image} failed with {status}");
-        }
+        use ext4kit::api::{BaseImage, CreateOptions};
+        let base = BaseImage::parse(image).map_err(|error| anyhow::anyhow!("{}", error.chain()))?;
+        let options = CreateOptions {
+            base: Some(base),
+            events: Some(std::sync::Arc::new(PrintImport)),
+            ..CreateOptions::default()
+        };
+        ext4kit::api::create(output, &options)
+            .map_err(|error| anyhow::anyhow!("{}", error.chain()))?;
         Ok(())
     }
 }

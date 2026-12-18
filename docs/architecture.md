@@ -58,9 +58,9 @@ line. Snapshotting goes through `ext4kit::api::snapshot`: the freeze
 guard has to run in-process between the last image read and the ref
 update. A sync uses `ext4kit::api::capture_working_tree` and
 `ext4kit::api::rebase`; sluice never reimplements their ignore, blob
-limit or line-ending rules. Only importing an OCI image still uses the
-`ext4kit` binary, through `ImagePuller`, because that entry point is not
-part of the library yet. The `WorkDiskBuilder`, `ImagePuller`,
+limit or line-ending rules. Importing an OCI image uses
+`ext4kit::api::create` with a base image (`ImagePuller`), so no external
+`ext4kit` binary is involved. The `WorkDiskBuilder`, `ImagePuller`,
 `Snapshotter`, `WorkingTreeCapture` and `Rebaser` traits are the seams
 that switch without touching the commands.
 

@@ -40,7 +40,7 @@ impl Context {
         let config = Config::load(&home)?;
         let store = SandboxStore::new(home.clone());
         let ext4kit = Box::new(Ext4kitWorkDisk::new());
-        let images = Box::new(Ext4kitImagePuller::from_env());
+        let images = Box::new(Ext4kitImagePuller::new());
         let secrets = open_store(&home);
         let supervisor = Box::new(LocalProbe::new(home.clone()));
         Ok(Self {
