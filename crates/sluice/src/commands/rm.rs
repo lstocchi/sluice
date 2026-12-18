@@ -492,7 +492,9 @@ mod tests {
         let mut report = fake_snapshot_report();
         report.repos.push(RepoSnapshot {
             root: "/partial".to_owned(),
-            outcome: RepoSnapshotOutcome::Failed("the blob budget was exceeded".to_owned()),
+            outcome: RepoSnapshotOutcome::Failed(crate::ext4kit::RepoSnapshotFailure::new(
+                "the blob budget was exceeded",
+            )),
             notes: Vec::new(),
         });
         report

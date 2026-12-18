@@ -1,7 +1,7 @@
 //! The command-line surface. Only the verbs implemented so far are
 //! present.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 /// microVM sandboxes for AI agents, on ext4kit and libkrun.
@@ -28,8 +28,11 @@ pub enum CliCommand {
         #[arg(long)]
         agent: String,
 
-        /// Host folder, optionally with its /work target.
-        #[arg(long = "folder", value_name = "HOST[:/work/PATH]")]
+        /// Host folder, optionally with the guest directory it fills. The
+        /// path is placed inside the sandbox's work disk: /app is stored
+        /// as /work/app, and / names no directory (a folder cannot be the
+        /// work disk's root). Without a path the folder's name is used.
+        #[arg(long = "folder", value_name = "HOST[:/PATH]")]
         folders: Vec<String>,
 
         /// Work-disk size in GiB. Defaults to the folders' size plus
@@ -137,6 +140,13 @@ pub enum CliCommand {
         #[arg(long, value_name = "MIB", value_parser = clap::value_parser!(u64).range(1..))]
         max_total_size: Option<u64>,
     },
+
+    /// Make the running sandbox's /work match the host's current branch,
+    /// including uncommitted changes, and restart the review chain.
+    ///
+    /// The agent session survives the sync. Files the agent created and
+    /// gitignored paths stay in place.
+    Sync(SyncArgs),
 
     /// Show git diff base..head for the sandbox's mapped repositories.
     Diff {
@@ -247,6 +257,29 @@ pub enum EgressCommand {
     },
 }
 
+/// The arguments of `sluice sync`.
+#[derive(Args, Debug)]
+pub struct SyncArgs {
+    /// Sandbox name.
+    pub name: String,
+
+    /// Sync only the repository mapped at this guest directory, as
+    /// `app` or `/work/app` (`sluice inspect` lists them). Without it,
+    /// every repository mapped at its root is synced.
+    pub target: Option<String>,
+
+    /// Reset the guest to this host commit (a SHA, tag, branch or any
+    /// git revision) instead of the host's working tree. Uncommitted
+    /// host changes are ignored. Needs TARGET when the sandbox maps
+    /// more than one repository.
+    #[arg(long = "ref", value_name = "REV")]
+    pub rev: Option<String>,
+
+    /// Sync even when the pre-sync snapshot fails.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +295,7 @@ mod tests {
             "--agent",
             "claude-code",
             "--folder",
-            "C:/src:/work/src",
+            "C:/src:/src",
             "--size",
             "2",
             "--cpu",
@@ -296,7 +329,7 @@ mod tests {
         };
         assert_eq!(name, "demo");
         assert_eq!(agent, "claude-code");
-        assert_eq!(folders, ["C:/src:/work/src"]);
+        assert_eq!(folders, ["C:/src:/src"]);
         assert_eq!(size_gib, Some(2));
         assert_eq!(cpu, Some(2));
         assert_eq!(mem, Some(1024));
@@ -452,6 +485,41 @@ mod tests {
                 path: None
             } if name == "demo"
         ));
+    }
+
+    #[test]
+    fn sync_parses_its_target_ref_and_force() {
+        let cli = Cli::try_parse_from(["sluice", "sync", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Sync(SyncArgs {
+                ref name,
+                target: None,
+                rev: None,
+                force: false
+            }) if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "sync", "demo", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Sync(SyncArgs {
+                ref name,
+                target: None,
+                rev: None,
+                force: true
+            }) if name == "demo"
+        ));
+        let cli = Cli::try_parse_from(["sluice", "sync", "demo", "app", "--ref", "v1.2"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            CliCommand::Sync(SyncArgs {
+                ref name,
+                target: Some(ref target),
+                rev: Some(ref rev),
+                force: false
+            }) if name == "demo" && target == "app" && rev == "v1.2"
+        ));
+        assert!(Cli::try_parse_from(["sluice", "sync"]).is_err());
     }
 
     #[test]

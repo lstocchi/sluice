@@ -21,10 +21,12 @@ guest -> host  Hello { version, sandbox }
 host -> guest  Welcome { version, mode, agent, workdirs, credential_paths }
 ```
 
-Both sides compare `version` with `PROTOCOL_VERSION` (currently 2) and
+Both sides compare `version` with `PROTOCOL_VERSION` (currently 3) and
 refuse a mismatch. Version 2 moved the agent onto a pseudo-terminal and
-added `Console`, `AgentInput` and `AgentResize`; a version-1 guest image
-must be rebuilt before the new host can boot it. The guest also refuses a `Welcome` whose mode differs
+added `Console`, `AgentInput` and `AgentResize`. Version 3 adds the sync
+frames (`SyncBegin`, `SyncChunk`, `SyncEnd`, `SyncDone`, `SyncFailed`); a
+version-2 guest image must be rebuilt before the new host can boot it.
+The guest also refuses a `Welcome` whose mode differs
 from its kernel command line, an empty agent command, or a working
 directory that is not one of the mapped `/work` targets. `Error` before
 `Welcome` is a clean refusal with a reason.
@@ -101,6 +103,67 @@ same raw bytes — VT/ANSI escape sequences included — are appended to
 `logs/agent.log`, so `sluice logs` still works without a client attached.
 Ctrl-] detaches without disturbing the agent.
 
+## Sync
+
+`sluice sync` streams a git bundle to the guest and resets one checkout:
+
+```
+host -> guest  SyncBegin { id, workdir, sync_ref, head, wip, bundle_len }
+host -> guest  SyncChunk { id, data }        (<= 1 MiB each)
+host -> guest  SyncEnd { id }
+guest -> host  SyncDone { id }
+guest -> host  SyncFailed { id, kind, error }
+```
+
+`head` is the host's branch tip (`None` for an unborn HEAD), `wip` is the
+captured commit, and `sync_ref` is exactly `refs/sluice/sync/<label>`.
+`bundle_len` is the exact byte count of the chunks that follow; the
+largest accepted bundle is 8 GiB.
+
+The guest validates the whole `SyncBegin` before writing a byte: the
+workdir must be one of the `Welcome` targets, a `/work` path, and hold a
+`.git`; the commit ids are 40 or 64 hex digits; the ref is the exact
+expected name; and `bundle_len` bounds every chunk. A rejected chunk
+discards the partial bundle, and so does a new `SyncBegin` arriving
+before the previous stream's `SyncEnd` (the host abandoned it). The
+chunks go to a temporary file under `/tmp`, outside `/work`, which is
+deleted on every path. While a bundle is being applied, a new
+`SyncBegin` is refused; the worker releases the job before it sends its
+reply, so the host's next `SyncBegin` is never refused by mistake.
+
+`SyncEnd` starts a worker thread (the channel reader keeps handling
+console output and freezes) that runs, without a shell and with
+`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.autocrlf=false`
+and `safe.directory=*`:
+
+```
+git fetch --no-tags <bundle> <sync_ref>
+git cat-file -e <wip>^{commit}
+git checkout -f -B sluice-sync <head>
+git restore --source=<wip> --worktree -- .
+```
+
+For an unborn `head`, the checkout step is replaced by
+`read-tree --reset -u <empty tree>`, `update-ref -d refs/heads/sluice-sync`
+and `symbolic-ref HEAD refs/heads/sluice-sync`: tracked files leave the
+working tree, the index empties and the branch is unborn, even when an
+earlier sync or the agent already created `sluice-sync` (where
+`checkout --orphan` would refuse).
+
+The branch and index end at `head`, and the working tree equals `wip`'s
+tree: files the host deleted are removed, and host-untracked files show as
+untracked. Agent-created untracked files and ignored files stay.
+`core.autocrlf=false` is deliberate: `wip`'s blobs are already normalized
+on the host, so ext4kit's snapshot normalizes them back to the same
+objects.
+
+A fetch that reports a missing prerequisite is `MissingPrerequisite`; the
+host retries once with a full bundle. A missing `git` is `GitFailed` with
+a clear message. An LFS-tracked file stays its pointer file, matching the
+base; a required filter the image does not ship fails the sync with
+`GitFailed` and names the likely cause. The guest is not consulted for
+ids, refs or commits: the host's values are the only ones used.
+
 ## Agent supervision
 
 The agent runs as a session and process-group leader with a cleared
@@ -128,9 +191,10 @@ connects during boot finds it; the listener's backlog holds the
 connection until the event loop accepts it. Accepted connections are
 numbered and served on their own thread: the handshake happens there,
 then a reader thread forwards `Log`, `Console`, `AgentStarted`,
-`AgentExited`, `Frozen`/`FreezeFailed`, `Thawed`/`ThawFailed` and `Error`
+`AgentExited`, `Frozen`/`FreezeFailed`, `Thawed`/`ThawFailed`,
+`SyncDone`/`SyncFailed` and `Error`
 frames while a writer thread carries `PowerOff`, `Freeze`, `Thaw`,
-`AgentInput` and `AgentResize` back.
+`AgentInput`, `AgentResize`, `SyncBegin`, `SyncChunk` and `SyncEnd` back.
 
 - **Only a completed `Hello` claims the active slot.** A connection stays
   pending while it handshakes, so a local probe that connects and stays
@@ -167,13 +231,11 @@ rather than re-reading the host files or the secret store. A missing
 secret or unreadable credential file fails `sluice start` rather than
 booting a VM the agent cannot authenticate in.
 
-## Current gap
+## How the work disk is found
 
-The transitional `ext4kit create` CLI does not write a volume label, and
-does not print the filesystem UUID. The VMM child therefore reads
-`image_uuid` from the ext4kit tracking sidecar and puts it in
-`sluice.work_uuid`; the label is left at the guest's `sluice-work`
-default but never matches. When the ext4kit library's create result
-exposes `fs_uuid` (and `volume_label`), `new` records the value in
-`sandbox.toml` and the sidecar read goes away. As a diagnostic, the guest
-prints every inspected device and its label when no match is found.
+ext4kit writes no volume label, so the guest is told the filesystem UUID
+instead: `new` records the UUID from ext4kit's create report in
+`sandbox.toml`, and `start` puts it in `sluice.work_uuid`. The label is
+left at the guest's `sluice-work` default and never matches. As a
+diagnostic, the guest prints every inspected device and its label when no
+match is found.

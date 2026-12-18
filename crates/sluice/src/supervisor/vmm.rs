@@ -8,8 +8,8 @@
 //! disks: the untracked root disk the agent's runtime lives on and the
 //! ext4kit-tracked work disk at `/work`. The disks are attached directly,
 //! never behind an overlay, and libkrun's TSI stays off so gvproxy is the
-//! only network path. The guest finds the work disk by the UUID the
-//! tracking sidecar records, not by device order.
+//! only network path. The guest finds the work disk by the filesystem UUID
+//! `sandbox.toml` records, not by device order.
 
 use anyhow::{Context as _, Result, bail};
 use std::ffi::OsString;
@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use sluice_proto::GUEST_VSOCK_PORT;
 
-use crate::ext4kit::tracked_image_uuid;
 use crate::paths::SluiceHome;
 use crate::state::Sandbox;
 
@@ -319,9 +318,9 @@ pub struct VmPlan {
 }
 
 impl VmPlan {
-    /// Builds the plan for `sandbox`. The work disk's UUID comes from the
-    /// ext4kit tracking sidecar, because `sluice new` creates every work
-    /// disk with `--track`.
+    /// Builds the plan for `sandbox`. The work disk's UUID is the one
+    /// `sluice new` recorded in `sandbox.toml` when ext4kit created the
+    /// image.
     pub fn build(home: &SluiceHome, sandbox: &Sandbox, mode: BootMode) -> Result<Self> {
         // The label is interpolated into the kernel command line, whose
         // parser splits on whitespace: anything outside the ref-safe set
@@ -331,12 +330,11 @@ impl VmPlan {
         crate::state::validate_label(&sandbox.label)
             .with_context(|| format!("sandbox '{}' has an unusable label", sandbox.name))?;
         let work_disk = home.work_image(&sandbox.name);
-        let uuid = tracked_image_uuid(&home.work_sidecar(&sandbox.name)).with_context(|| {
-            format!(
-                "the work disk of sandbox '{}' cannot be identified",
-                sandbox.name
-            )
-        })?;
+        // The UUID lands on the kernel command line, so a hand-built
+        // `Sandbox` is checked here too, like the label above.
+        crate::state::validate_work_uuid(&sandbox.work_uuid)
+            .with_context(|| format!("sandbox '{}' has an unusable work UUID", sandbox.name))?;
+        let uuid = sandbox.work_uuid.clone();
         // The ext4kit records a UUID but no volume label yet, so the guest
         // is told the UUID. `root=` and `rootfstype=` are appended after
         // libkrunfw's virtiofs defaults and win as the later values.
@@ -708,12 +706,7 @@ mod tests {
     fn the_plan_names_both_disks_the_network_and_the_guest_channel() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        let uuid = "6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7";
-        std::fs::write(
-            fixture.home.work_sidecar("demo"),
-            format!(r#"{{"version":1,"image_uuid":"{uuid}"}}"#),
-        )
-        .unwrap();
+        let uuid = &sandbox.work_uuid;
 
         let plan = VmPlan::build(&fixture.home, &sandbox, BootMode::Run).unwrap();
         assert_eq!(plan.root_disk, fixture.home.root_image("demo"));
@@ -744,11 +737,6 @@ mod tests {
     fn a_recovery_plan_asks_the_guest_for_recover_mode() {
         let fixture = fixture_with_sandbox("demo");
         let sandbox = fixture.ctx.store.load("demo").unwrap();
-        std::fs::write(
-            fixture.home.work_sidecar("demo"),
-            r#"{"version":1,"image_uuid":"6f1c2a3b4c5d6e7f8091a2b3c4d5e6f7"}"#,
-        )
-        .unwrap();
 
         let plan = VmPlan::build(&fixture.home, &sandbox, BootMode::Recover).unwrap();
         assert_eq!(plan.mode, BootMode::Recover);
@@ -785,11 +773,15 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_without_a_sidecar_says_how_to_fix_it() {
+    fn a_work_uuid_that_could_split_the_kernel_command_line_is_refused() {
         let fixture = fixture_with_sandbox("demo");
-        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        // A hand-edited sandbox.toml could carry this; the kernel parser
+        // would otherwise see extra arguments.
+        sandbox.work_uuid = "6f1c 2a3b init=/bin/sh".to_owned();
         let error = VmPlan::build(&fixture.home, &sandbox, BootMode::Recover).unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("--track"), "{text}");
+        assert!(text.contains("unusable work UUID"), "{text}");
+        assert!(text.contains("32 lower-case hex digits"), "{text}");
     }
 }

@@ -40,6 +40,26 @@ pub fn snapshot(socket: &Path, request: &sluice_proto::rpc::SnapshotRequest) -> 
     )
 }
 
+/// Sends a sync request. One run holds a pre-sync snapshot and then a
+/// guest round-trip per repository, each bounded by the supervisor's
+/// `sync_timeout_ms`; the CLI's timeout only has to outlast the sum.
+pub fn sync(
+    socket: &Path,
+    force: bool,
+    target: Option<String>,
+    commit: Option<String>,
+) -> Result<Response> {
+    call(
+        socket,
+        &Request::Sync {
+            force,
+            target,
+            commit,
+        },
+        Duration::from_mins(30),
+    )
+}
+
 /// Unwraps a response, turning `Error` into the propagated message.
 pub fn expect_ok(response: Response) -> Result<String> {
     match response {

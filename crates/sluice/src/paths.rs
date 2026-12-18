@@ -130,6 +130,13 @@ impl SluiceHome {
         self.sandbox_dir(name).join("work.img")
     }
 
+    /// The temporary bundle one sync builds and sends. It lives beside the
+    /// sandbox state and is deleted when the run ends.
+    #[must_use]
+    pub fn sync_bundle(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("sync.bundle")
+    }
+
     #[must_use]
     pub fn root_image(&self, name: &str) -> PathBuf {
         self.sandbox_dir(name).join("root.img")

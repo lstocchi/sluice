@@ -25,6 +25,7 @@ sandboxes/<name>/
   work.img                 ext4kit-tracked work disk
   work.img.ext4kit-tracked  its tracking sidecar
   vmm.lock                 exclusive lock held by `__vmm` while it has the disks attached
+  sync.bundle              temporary bundle of a running sync (deleted when it ends)
   gvproxy.yaml             generated egress configuration
   gvproxy.sock             qemu-protocol endpoint libkrun connects to
   gvproxy-services.sock    gvproxy REST/SSE endpoint (used by egress)
@@ -48,6 +49,7 @@ channel (`sluice-proto::rpc`):
 | `Status` | `Status(SandboxStatus)`: VM state, agent state, mappings |
 | `Stop` | `Ok`; the supervisor stops its children, removes the socket and exits |
 | `Snapshot` | `Ok` with the report, or `Error` with the reason; the reply arrives after the guest is thawed |
+| `Sync { force, target, commit }` | `Ok` with the per-repository report, or `Error` when the pre-sync snapshot or any repository failed; `force` carries the run past a failed pre-snapshot; `target` (a normalized `/work/...` directory) restricts the run to the repository mapped there at its root; `commit` (a full id the CLI resolved from `--ref`, which requires `target`) replaces the working-tree capture |
 | `EgressList` | `Ok` with the filter's runtime and config allowlists, or "egress filtering is off" |
 | `EgressAdd` / `EgressRemove` | `Ok` with what changed, or `Error` (validation, policy/VM state, or gvproxy's REST API) |
 | `Attach { cols, rows }` | `Ok`, then `attach::Server` frames (`Output`, `Exit`, `Error`) on the same connection; the client sends `attach::Client` input/resize/detach frames |
@@ -96,7 +98,8 @@ VMM child (and kill it two seconds later).
 
 `sluice snapshot` is an RPC; the supervisor owns the whole freeze loop
 (`supervisor/snapshot.rs`), so a Ctrl-C on the CLI cannot leave `/work`
-frozen. One snapshot runs at a time and a second request is refused.
+frozen. One snapshot runs at a time and a second request is refused; a
+sync also excludes snapshots and the reverse.
 
 1. The supervisor sends `Freeze { lease, deadline_ms }`. The host timeout
    (`freeze_host_timeout_ms`, 30 s by default) is shorter than the guest
@@ -125,6 +128,86 @@ the reply and written to `supervisor.log` without the value.
 `stop`, a VMM exit and a guest channel close clear the lease before
 teardown. The guest thaws itself on its power-off path, and its watchdog
 thaws if the host disappears entirely.
+
+## Syncs
+
+`sluice sync` is an RPC; the supervisor owns the whole flow
+(`supervisor/sync.rs`), because it owns the guest channel and the same
+"one long job at a time" guard. A sync and a snapshot exclude each other:
+while either runs, the other is refused with a message saying so.
+
+1. **Pre-sync snapshot.** The normal freeze/snapshot loop runs, so the
+   agent's work is published to `head` before the chain restarts. Its
+   report is embedded in the sync reply, secret scan included. If it
+   fails, the sync stops with an `Error` unless `--force` was passed.
+2. **Repository selection.** Every distinct `folder.repo` with a folder
+   whose host path is that repository root is a target, with that
+   folder's guest target as the workdir. A repository mapped only by
+   subfolders is skipped with a note. With a `target`, only the
+   repository whose root mapping is at that directory is kept and nothing
+   is reported as skipped. A target that matches none, a `commit` without
+   a target, or a sandbox with no repository mapped at its root is
+   refused before the pre-sync snapshot.
+3. **Capture.** ext4kit turns each host working tree into a `wip` commit
+   (tree = working tree, parent = host HEAD) through a throwaway index;
+   the host's index, refs and files are untouched. The capture's byte
+   budget is the work image's size, like `create`'s baseline. A
+   `BudgetExceeded` fails only that repository. With a `commit`, there is
+   no capture: after checking that the id is a commit in the host
+   repository, it is both the guest's HEAD and `wip` (nothing pending),
+   and the rest of the flow is
+   unchanged — the guest resets `sluice-sync` to it and `base` moves to
+   it.
+   Nothing sent to the guest is scanned: the host is trusted, and the
+   guest already holds every value sluice injects. The guest→host
+   direction is covered by the snapshot scan.
+4. **Bundle.** A temporary `refs/sluice/sync/<label>` ref points at `wip`;
+   `git bundle create` includes the host's new history plus `wip`. The
+   bundle is thin (`^<expected_base^>`) when `expected_base^` is an
+   ancestor of `wip`, and full otherwise (after a branch switch or
+   rebase). The ref is deleted on
+   every path, and the bundle file is written under the sandbox directory
+   and deleted afterwards.
+5. **Guest.** The bundle is streamed in `SyncBegin`/`SyncChunk`/`SyncEnd`
+   frames, one repository at a time, with at most a few chunks queued for
+   the connection's writer, so a large bundle is never held in memory and
+   frames queued behind it (thaws, keystrokes) are not delayed. A reply
+   the guest already sent is checked before every chunk, so a refused
+   request stops the stream at once. The transfer itself gets
+   `sync_timeout_ms` plus the bundle's length at 1 MiB/s; a guest that
+   does not take the bundle in that time fails the repository without
+   `SyncEnd`, so nothing is applied. Once every chunk has been written to
+   the socket (`SyncEnd` is queued right behind them), the supervisor
+   waits up to `sync_timeout_ms` (120 s by default) for `SyncDone` or
+   `SyncFailed`. Attempt ids come from one counter per supervisor, so a
+   late reply to an earlier sync never matches the current one. A
+   `MissingPrerequisite` reply triggers exactly one retry with a full
+   bundle.
+
+   A timeout after the bundle was sent, or a channel that closes then,
+   leaves a guest that may still apply it, so the report says so and
+   tells the user to sync again. After any timeout or a closed channel,
+   the remaining repositories are not attempted. The guest's error text is capped at 4 KiB and stripped of
+   control characters and escape sequences before it reaches the report;
+   no value from a reply is used for a host decision.
+6. **Rebase.** One ext4kit `rebase` call moves each accepted
+   repository's `base` to `wip` (compare-and-swap against the base read
+   before the capture), retires the old `base`/`head` under
+   `previous/<timestamp>/`, and updates the sidecar without opening the
+   image. Repositories that failed or were skipped at any earlier step
+   are not passed in, so their chains stay untouched.
+7. **Report.** Per repository: the synced HEAD (short) and how many
+   pending changes were carried, or the synced `--ref` commit, the
+   `sluice-sync` branch, the
+   `previous/` refs, files left out for size, or the sanitized failure
+   reason. Skipped repositories carry their reason. Agent-created
+   untracked files will appear as additions in the next diff; that is
+   expected.
+
+The guest's `/work` reset is forced: if the agent is editing during a
+sync, its changes are overwritten. The pre-sync snapshot is the safety
+net. `stop` during a sync marks the channel lost so the driver stops
+waiting; ref and bundle cleanup still runs on every path.
 
 ## `rm`: the final snapshot and the recovery boot
 
@@ -199,12 +282,10 @@ of the recovery boot. It is deleted with the sandbox on a successful
 
 ## Current limits
 
-- **The work disk is found by UUID from the ext4kit sidecar.** The
-  transitional `ext4kit create` CLI writes no volume label and does not
-  print the filesystem UUID, so the VMM child reads `image_uuid` from the
-  tracking sidecar. That read goes away when ext4kit's library returns
-  `fs_uuid`; `Ext4kitSnapshotter` also opens the image and its sidecar
-  for its UUID pre-check, but only to classify a mismatch.
+- **The work disk is found by UUID, not by volume label.** `new` stores
+  the filesystem UUID ext4kit's create report returned in `sandbox.toml`,
+  and `start` puts it in `sluice.work_uuid`. ext4kit writes no volume
+  label yet, so the guest's `sluice-work` label never matches.
 - **Runtime egress entries do not survive a restart.** gvproxy holds
   them until the sandbox stops; the agent's `egress` list is what `start`
   applies again. `egress add`/`rm` also require a live VM (`starting` or

@@ -21,15 +21,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::egress::Policy;
-use crate::ext4kit::Snapshotter;
+use crate::ext4kit::{Rebaser, Snapshotter, WorkingTreeCapture};
 use crate::gvproxy_api::{Allowlist, EgressAdmin};
 use crate::paths::SluiceHome;
+use crate::repo::Bundler;
 use crate::state::Sandbox;
 
 use super::guest::{self, GuestEvent, GuestLink, GuestSetup};
 use super::network::{NetworkLauncher, NetworkProcess};
 use super::snapshot::{self, Driver, Job, Settings};
 use super::socket::{UnixListener, UnixStream};
+use super::sync::{self, SyncJob};
 use super::vmm::{self, ExitKind, VmmProcess, VmmRunner};
 
 /// How long the guest gets to stop the agent, unmount `/work` and power
@@ -63,8 +65,16 @@ pub struct RuntimeConfig {
     pub vmm: Box<dyn VmmRunner>,
     /// The ext4kit snapshot boundary.
     pub snapshotter: Box<dyn Snapshotter>,
+    /// The working-tree capture boundary.
+    pub capture: Box<dyn WorkingTreeCapture>,
+    /// The bundle builder for a sync.
+    pub bundler: Box<dyn Bundler>,
+    /// The tracking rebase boundary.
+    pub rebaser: Box<dyn Rebaser>,
     /// Freeze timeouts and retry policy, from `config.toml`.
     pub snapshot_settings: Settings,
+    /// How long the guest gets to apply one sync bundle.
+    pub sync_timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -106,12 +116,21 @@ struct Session<'a> {
     state: State,
     process: Option<VmmProcess>,
     snapshotter: Arc<dyn Snapshotter>,
+    capture: Arc<dyn WorkingTreeCapture>,
+    bundler: Arc<dyn Bundler>,
+    rebaser: Arc<dyn Rebaser>,
     snapshot_settings: Settings,
+    sync_timeout: Duration,
     work_image: PathBuf,
     /// Allocates freeze leases for every snapshot job and retry.
     lease_counter: Arc<AtomicU64>,
     /// The snapshot in flight, if any.
     snapshot: Option<Job>,
+    /// Allocates guest attempt ids for every sync, so a late reply to an
+    /// earlier sync never matches the current one.
+    sync_ids: Arc<AtomicU64>,
+    /// The sync in flight, if any.
+    sync: Option<SyncJob>,
     /// The interactive client, if one is attached.
     attach: Option<AttachSink>,
 }
@@ -170,7 +189,11 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         egress,
         vmm,
         snapshotter,
+        capture,
+        bundler,
+        rebaser,
         snapshot_settings,
+        sync_timeout,
     } = config;
     let name = sandbox.name.clone();
     let policy_disabled = policy.is_disabled();
@@ -245,10 +268,16 @@ pub fn serve(config: RuntimeConfig) -> Result<()> {
         state: State::STARTING,
         process: Some(process),
         snapshotter: Arc::from(snapshotter),
+        capture: Arc::from(capture),
+        bundler: Arc::from(bundler),
+        rebaser: Arc::from(rebaser),
         snapshot_settings,
+        sync_timeout,
         work_image: home.work_image(&name),
         lease_counter: Arc::new(AtomicU64::new(1)),
+        sync_ids: Arc::new(AtomicU64::new(1)),
         snapshot: None,
+        sync: None,
         attach: None,
     };
     // The VM stays `starting` until the guest completes the handshake.
@@ -416,6 +445,16 @@ impl Session<'_> {
             Request::EgressAdd { domain } => Some((self.egress_add(&domain), false)),
             Request::EgressRemove { domain } => Some((self.egress_remove(&domain), false)),
             Request::Attach { cols, rows } => self.start_attach(stream, cols, rows),
+            Request::Sync {
+                force,
+                target,
+                commit,
+            } => match self.sync_selection(target.as_deref(), commit.is_some()) {
+                Ok((repos, skipped)) => self.start_sync(force, repos, skipped, commit, stream),
+                // Refused before the pre-sync snapshot, so a bad request
+                // costs nothing.
+                Err(message) => Some((Response::error(message), false)),
+            },
         }
     }
 
@@ -628,6 +667,15 @@ impl Session<'_> {
                 false,
             ));
         }
+        if self.sync.as_ref().is_some_and(SyncJob::is_running) {
+            return Some((
+                Response::error(
+                    "a sync of this sandbox is already running; \
+                     snapshots and syncs exclude each other",
+                ),
+                false,
+            ));
+        }
         let Some(active) = self.active.as_ref() else {
             return Some((
                 Response::error("the guest channel is not connected yet"),
@@ -667,6 +715,151 @@ impl Session<'_> {
         self.snapshot = Some(job);
         snapshot::spawn(driver, reply);
         // The job writes the reply; no immediate response.
+        None
+    }
+
+    /// Starts one sync job. It owns the reply connection and a pre-sync
+    /// snapshot job (whose freeze acknowledgements the event loop routes
+    /// through `self.snapshot`), so the event loop stays free.
+    /// The repositories a sync request covers. The CLI checked the target
+    /// against the same state; this covers every RPC caller.
+    fn sync_selection(
+        &self,
+        target: Option<&str>,
+        has_commit: bool,
+    ) -> Result<(Vec<sync::RepoMapping>, Vec<sync::SkippedRepo>), String> {
+        let (mut repos, skipped) = sync::select_repos(self.sandbox);
+        match target {
+            Some(target) => {
+                repos.retain(|mapping| mapping.workdir == target);
+                if repos.is_empty() {
+                    return Err(format!(
+                        "no repository of sandbox '{}' is mapped at its root at {target}",
+                        self.sandbox.name
+                    ));
+                }
+                // Repositories outside the target are not part of this run.
+                Ok((repos, Vec::new()))
+            }
+            None if has_commit => {
+                Err("a sync to a commit must name its target repository".to_owned())
+            }
+            None if repos.is_empty() => Err(sync::nothing_to_sync(&self.sandbox.name, &skipped)),
+            None => Ok((repos, skipped)),
+        }
+    }
+
+    fn start_sync(
+        &mut self,
+        force: bool,
+        repos: Vec<sync::RepoMapping>,
+        skipped: Vec<sync::SkippedRepo>,
+        commit: Option<String>,
+        stream: &mut UnixStream,
+    ) -> Option<(Response, bool)> {
+        if self.state.vm != VmState::Running {
+            return Some((
+                Response::error(format!(
+                    "sandbox '{}' is {}; run `sluice start {}` first",
+                    self.sandbox.name, self.state.vm, self.sandbox.name
+                )),
+                false,
+            ));
+        }
+        // The CLI refuses this too; checking here covers every RPC caller
+        // before the pre-sync snapshot runs.
+        if self.sandbox.include_ignored {
+            return Some((
+                Response::error(format!(
+                    "sandbox '{}' was created with --include-ignored: its baseline contains \
+                     files git ignores, which a working-tree capture can never reproduce; \
+                     re-create it without --include-ignored to use `sluice sync`",
+                    self.sandbox.name
+                )),
+                false,
+            ));
+        }
+        if self.sync.as_ref().is_some_and(SyncJob::is_running) {
+            return Some((
+                Response::error("a sync of this sandbox is already running"),
+                false,
+            ));
+        }
+        if self.snapshot.as_ref().is_some_and(Job::is_running) {
+            return Some((
+                Response::error(
+                    "a snapshot of this sandbox is already running; \
+                     snapshots and syncs exclude each other",
+                ),
+                false,
+            ));
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Some((
+                Response::error("the guest channel is not connected yet"),
+                false,
+            ));
+        };
+        let connection = active.connection();
+        let control = active.control();
+        let reply = match stream.try_clone() {
+            Ok(reply) => reply,
+            Err(error) => {
+                return Some((
+                    Response::error(format!("cannot keep the request connection open: {error}")),
+                    false,
+                ));
+            }
+        };
+
+        // The pre-sync snapshot is a normal snapshot job; the event loop
+        // routes its freeze acknowledgements through `self.snapshot`.
+        let (snapshot_job, ack_rx) = Job::new(connection, Arc::clone(&self.lease_counter));
+        let secrets = self.guest_setup.secret_values();
+        let snapshot_driver = Driver {
+            lease_counter: snapshot_job.lease_counter(),
+            lease: snapshot_job.current_lease(),
+            freeze: snapshot_job.freeze_state(),
+            ack_rx,
+            running: snapshot_job.running_flag(),
+            control: control.clone(),
+            snapshotter: Arc::clone(&self.snapshotter),
+            image: self.work_image.clone(),
+            label: self.sandbox.label.clone(),
+            settings: self.snapshot_settings,
+            secrets,
+            allow_unstable: false,
+            ignore_uuid: false,
+            max_blob_size_mib: None,
+            max_total_size_mib: None,
+        };
+        self.snapshot = Some(snapshot_job);
+
+        let (sync_job, replies) = SyncJob::new(connection, Arc::clone(&self.sync_ids));
+        let max_total_bytes = fs::metadata(&self.work_image).ok().map(|meta| meta.len());
+        let driver = sync::Driver {
+            label: self.sandbox.label.clone(),
+            image: self.work_image.clone(),
+            bundle: self.home.sync_bundle(&self.sandbox.name),
+            control,
+            replies,
+            running: sync_job.running_flag(),
+            current_id: sync_job.current_id(),
+            next_id: sync_job.id_counter(),
+            snapshot: snapshot_driver,
+            capture: Arc::clone(&self.capture),
+            bundler: Arc::clone(&self.bundler),
+            rebaser: Arc::clone(&self.rebaser),
+            force,
+            timeout: self.sync_timeout,
+            repos,
+            skipped,
+            commit,
+            max_total_bytes,
+        };
+        self.sync = Some(sync_job);
+        sync::spawn(driver, reply);
+        // The job writes the reply.
         None
     }
 
@@ -783,6 +976,21 @@ impl Session<'_> {
                     job.thaw_failed(connection, lease, error);
                 }
             }
+            GuestEvent::SyncDone { connection, id } => {
+                if let Some(job) = &self.sync {
+                    job.done(connection, id);
+                }
+            }
+            GuestEvent::SyncFailed {
+                connection,
+                id,
+                kind,
+                error,
+            } => {
+                if let Some(job) = &self.sync {
+                    job.failed(connection, id, kind, error);
+                }
+            }
             GuestEvent::Warning {
                 connection,
                 message,
@@ -822,6 +1030,11 @@ impl Session<'_> {
     fn closed(&mut self, connection: u64) {
         if self.current_connection(connection) {
             if let Some(job) = &self.snapshot
+                && job.connection() == connection
+            {
+                job.channel_lost();
+            }
+            if let Some(job) = &self.sync
                 && job.connection() == connection
             {
                 job.channel_lost();
@@ -875,6 +1088,10 @@ impl Session<'_> {
         // ext4kit is no longer holding it: `sluice stop && sluice rm`
         // would otherwise fail on Windows with a sharing violation.
         if let Some(job) = &self.snapshot {
+            job.channel_lost();
+            job.wait_idle(snapshot::SNAPSHOT_STOP_GRACE);
+        }
+        if let Some(job) = &self.sync {
             job.channel_lost();
             job.wait_idle(snapshot::SNAPSHOT_STOP_GRACE);
         }
@@ -941,6 +1158,9 @@ impl Session<'_> {
         if let Some(job) = &self.snapshot {
             job.channel_lost();
         }
+        if let Some(job) = &self.sync {
+            job.channel_lost();
+        }
         self.active = None;
         self.pending.clear();
         match vmm::classify_exit(code) {
@@ -984,12 +1204,16 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext4kit::{RepoSnapshot, RepoSnapshotOutcome, SnapshotReport};
+    use crate::ext4kit::{
+        FakeCapture, FakeRebaser, RepoSnapshot, RepoSnapshotOutcome, SnapshotReport,
+    };
+    use crate::repo::FakeBundler;
+    use crate::state::EnvSecret;
     use crate::supervisor::client;
     use crate::supervisor::network::NoopLauncher;
     use crate::supervisor::vmm::FakeVmm;
     use crate::test_support::fixture_with_sandbox;
-    use sluice_proto::{Message, PROTOCOL_VERSION};
+    use sluice_proto::{Message, PROTOCOL_VERSION, SyncFailureKind};
     use std::io::BufReader;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1010,14 +1234,18 @@ mod tests {
     }
 
     struct Harness {
-        _fixture: crate::test_support::Fixture,
+        fixture: crate::test_support::Fixture,
         socket: PathBuf,
         guest_socket: PathBuf,
         label: String,
         fake: Arc<FakeVmm>,
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        capture: Arc<FakeCapture>,
+        bundler: Arc<FakeBundler>,
+        rebaser: Arc<FakeRebaser>,
         egress: Arc<crate::gvproxy_api::FakeEgress>,
-        /// Every freeze, thaw and power-off the scripted guest received.
+        /// Every freeze, thaw, sync and power-off the scripted guest
+        /// received.
         requests: Arc<std::sync::Mutex<Vec<Message>>>,
         handle: JoinHandle<Result<()>>,
         /// Held for the whole test; released when the harness is dropped.
@@ -1034,6 +1262,25 @@ mod tests {
         Fail,
     }
 
+    /// How the scripted guest answers a sync.
+    #[derive(Clone, Debug)]
+    enum SyncAnswer {
+        Done,
+        /// Refuse the first bundle with `MissingPrerequisite`, accept the
+        /// retry.
+        MissingOnce,
+        /// Never answer, so the supervisor's sync timeout fires.
+        Silence,
+        /// Fail with this untrusted text.
+        FailWith(String),
+        /// Refuse every `SyncBegin` at once, as a real guest refuses a bad
+        /// request, then leave the chunks to the main loop.
+        RejectBegin,
+        /// Stop reading for this long after `SyncBegin`, like a guest that
+        /// cannot keep up, then resume.
+        Stall(Duration),
+    }
+
     impl Harness {
         /// Connects a scripted guest and waits for the handshake to be
         /// reported as running. Returns the scripted guest's thread.
@@ -1041,8 +1288,15 @@ mod tests {
             self.guest_connects_with(Thaw::Confirm)
         }
 
-        /// As [`Harness::guest_connects`], with control over the thaw.
+        /// As [`Harness::guest_connects`], with control over the thaw. The
+        /// guest applies every sync.
         fn guest_connects_with(&self, thaw: Thaw) -> JoinHandle<()> {
+            self.guest_connects_full(thaw, SyncAnswer::Done)
+        }
+
+        /// As [`Harness::guest_connects`], with control over the thaw and
+        /// the sync replies.
+        fn guest_connects_full(&self, thaw: Thaw, sync_answer: SyncAnswer) -> JoinHandle<()> {
             wait_until(|| self.guest_socket.exists());
             let stream =
                 crate::supervisor::socket::connect(&self.guest_socket, Duration::from_secs(5))
@@ -1069,6 +1323,7 @@ mod tests {
                     read_frame::<Message>(&mut reader).unwrap(),
                     Some(Message::StartAgent)
                 );
+                let mut sync_attempts = 0usize;
                 // Stay connected until the supervisor closes the channel
                 // or asks for a power-off, which a real guest turns into a
                 // clean VMM exit.
@@ -1097,6 +1352,30 @@ mod tests {
                                     .unwrap();
                                 }
                             }
+                        }
+                        Message::SyncBegin { id, bundle_len, .. } => {
+                            requests.lock().unwrap().push(message.clone());
+                            answer_sync(
+                                &mut reader,
+                                &mut writer,
+                                &sync_answer,
+                                &mut sync_attempts,
+                                *id,
+                                *bundle_len,
+                            );
+                        }
+                        // Only reached for chunks the guest did not take
+                        // inside `SyncBegin` (a rejected or stalled
+                        // request). The payload is dropped to keep the
+                        // record small.
+                        Message::SyncChunk { id, .. } => {
+                            requests.lock().unwrap().push(Message::SyncChunk {
+                                id: *id,
+                                data: Vec::new(),
+                            });
+                        }
+                        Message::SyncEnd { .. } => {
+                            requests.lock().unwrap().push(message.clone());
                         }
                         Message::PowerOff => {
                             let _ = fake.exit(Some(0));
@@ -1133,6 +1412,114 @@ mod tests {
                 })
                 .collect()
         }
+
+        /// Every `SyncBegin` the guest received.
+        fn sync_begins(&self) -> Vec<u64> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SyncBegin { bundle_len, .. } => Some(*bundle_len),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The id of every `SyncBegin` the guest received.
+        fn sync_begin_ids(&self) -> Vec<u64> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SyncBegin { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// How many chunks and `SyncEnd` frames reached the guest's main
+        /// loop (a rejected or stalled request).
+        fn stray_sync_frames(&self) -> (usize, usize) {
+            let requests = self.requests.lock().unwrap();
+            let chunks = requests
+                .iter()
+                .filter(|message| matches!(message, Message::SyncChunk { .. }))
+                .count();
+            let ends = requests
+                .iter()
+                .filter(|message| matches!(message, Message::SyncEnd { .. }))
+                .count();
+            (chunks, ends)
+        }
+
+        /// The bundle path the supervisor deletes after every sync.
+        fn bundle(&self) -> PathBuf {
+            self.fixture.home.sync_bundle("demo")
+        }
+    }
+
+    /// The scripted guest's answer to one `SyncBegin`: it reads the
+    /// bundle and `SyncEnd` (unless it rejects or stalls) and replies as
+    /// `answer` says.
+    fn answer_sync(
+        reader: &mut BufReader<crate::supervisor::socket::UnixStream>,
+        writer: &mut crate::supervisor::socket::UnixStream,
+        answer: &SyncAnswer,
+        attempts: &mut usize,
+        id: u64,
+        bundle_len: u64,
+    ) {
+        match answer {
+            SyncAnswer::RejectBegin => {
+                write_frame(
+                    writer,
+                    &Message::SyncFailed {
+                        id,
+                        kind: SyncFailureKind::BadRequest,
+                        error: "rejected".to_owned(),
+                    },
+                )
+                .unwrap();
+                return;
+            }
+            SyncAnswer::Stall(pause) => {
+                std::thread::sleep(*pause);
+                return;
+            }
+            _ => {}
+        }
+        let mut received = 0u64;
+        while received < bundle_len {
+            match read_frame::<Message>(reader).unwrap() {
+                Some(Message::SyncChunk { data, .. }) => {
+                    received += u64::try_from(data.len()).unwrap();
+                }
+                other => panic!("expected SyncChunk, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            read_frame::<Message>(reader).unwrap(),
+            Some(Message::SyncEnd { id })
+        );
+        let attempt = *attempts;
+        *attempts += 1;
+        let reply = match (answer, attempt) {
+            (SyncAnswer::Silence, _) => return,
+            (SyncAnswer::MissingOnce, 0) => Message::SyncFailed {
+                id,
+                kind: SyncFailureKind::MissingPrerequisite,
+                error: "missing prerequisite".to_owned(),
+            },
+            (SyncAnswer::FailWith(error), _) => Message::SyncFailed {
+                id,
+                kind: SyncFailureKind::GitFailed,
+                error: error.clone(),
+            },
+            _ => Message::SyncDone { id },
+        };
+        write_frame(writer, &reply).unwrap();
     }
 
     fn start() -> Harness {
@@ -1149,17 +1536,22 @@ mod tests {
     /// A supervisor whose agent already has an allowlist, so runtime
     /// egress changes reach the filter API instead of being refused.
     fn start_enforcing() -> Harness {
-        start_full(
+        start_complete(
             Some(
                 crate::egress::Policy::parse(&["api.anthropic.com".to_owned()])
                     .expect("the test policy is valid"),
             ),
             Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
             Settings {
                 host_timeout: Duration::from_secs(2),
                 guest_deadline: Duration::from_secs(3),
                 retries: 1,
             },
+            Duration::from_secs(2),
+            None,
         )
     }
 
@@ -1167,17 +1559,70 @@ mod tests {
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
         snapshot_settings: Settings,
     ) -> Harness {
-        start_full(None, snapshotter, snapshot_settings)
+        start_complete(
+            None,
+            snapshotter,
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            snapshot_settings,
+            Duration::from_secs(2),
+            None,
+        )
     }
 
-    fn start_full(
+    /// A supervisor with scripted sync seams and an optional injected
+    /// secret, over the fixture's `demo` sandbox.
+    #[allow(clippy::too_many_arguments)]
+    fn start_complete(
         policy_override: Option<Policy>,
         snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        capture: Arc<FakeCapture>,
+        bundler: Arc<FakeBundler>,
+        rebaser: Arc<FakeRebaser>,
         snapshot_settings: Settings,
+        sync_timeout: Duration,
+        secret: Option<&[u8]>,
+    ) -> Harness {
+        start_in(
+            fixture_with_sandbox("demo"),
+            policy_override,
+            snapshotter,
+            capture,
+            bundler,
+            rebaser,
+            snapshot_settings,
+            sync_timeout,
+            secret,
+        )
+    }
+
+    /// The full harness over an already prepared fixture.
+    #[allow(clippy::too_many_arguments)]
+    fn start_in(
+        fixture: crate::test_support::Fixture,
+        policy_override: Option<Policy>,
+        snapshotter: Arc<crate::ext4kit::FakeSnapshotter>,
+        capture: Arc<FakeCapture>,
+        bundler: Arc<FakeBundler>,
+        rebaser: Arc<FakeRebaser>,
+        snapshot_settings: Settings,
+        sync_timeout: Duration,
+        secret: Option<&[u8]>,
     ) -> Harness {
         let serial = serial();
-        let fixture = fixture_with_sandbox("demo");
-        let sandbox = fixture.ctx.store.load("demo").unwrap();
+        let mut sandbox = fixture.ctx.store.load("demo").unwrap();
+        if let Some(value) = secret {
+            sandbox.secrets.env.push(EnvSecret {
+                key: "API_KEY".to_owned(),
+                store_key: "sandbox/demo/env/API_KEY".to_owned(),
+            });
+            fixture
+                .ctx
+                .secrets
+                .put("sandbox/demo/env/API_KEY", value)
+                .unwrap();
+        }
         let agent = fixture.ctx.config.agent("test").unwrap();
         let policy =
             policy_override.unwrap_or_else(|| crate::egress::Policy::parse(&agent.egress).unwrap());
@@ -1215,17 +1660,24 @@ mod tests {
             egress: Box::new(Arc::clone(&egress)),
             vmm: Box::new(fake.clone()),
             snapshotter: Box::new(snapshotter.clone()),
+            capture: Box::new(Arc::clone(&capture)),
+            bundler: Box::new(Arc::clone(&bundler)),
+            rebaser: Box::new(Arc::clone(&rebaser)),
             snapshot_settings,
+            sync_timeout,
         };
         let handle = std::thread::spawn(move || serve(config));
         wait_until(|| socket.exists());
         Harness {
-            _fixture: fixture,
+            fixture,
             socket,
             guest_socket,
             label,
             fake,
             snapshotter,
+            capture,
+            bundler,
+            rebaser,
             egress,
             requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             handle,
@@ -1640,6 +2092,718 @@ mod tests {
         let reply = snapshot(&harness.socket);
         assert!(
             matches!(&reply, Response::Error { message } if message.contains("start it before snapshotting")),
+            "{reply:?}"
+        );
+        stop_and_join(harness, guest);
+    }
+
+    fn sync_call(socket: &std::path::Path, force: bool) -> Response {
+        client::call(
+            socket,
+            &Request::Sync {
+                force,
+                target: None,
+                commit: None,
+            },
+            Duration::from_secs(15),
+        )
+        .unwrap()
+    }
+
+    fn sync_settings() -> Settings {
+        Settings {
+            host_timeout: Duration::from_secs(2),
+            guest_deadline: Duration::from_secs(3),
+            retries: 1,
+        }
+    }
+
+    fn sync_harness(
+        capture: Arc<FakeCapture>,
+        bundler: Arc<FakeBundler>,
+        rebaser: Arc<FakeRebaser>,
+    ) -> Harness {
+        start_complete(
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            capture,
+            bundler,
+            rebaser,
+            sync_settings(),
+            Duration::from_secs(2),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_sync_snapshots_captures_bundles_ships_and_rebases() {
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = sync_call(&harness.socket, false) else {
+            panic!("the sync failed");
+        };
+        assert!(
+            message.contains(&format!("sync of '{}' completed", harness.label)),
+            "{message}"
+        );
+        assert!(message.contains("pre-sync snapshot:"), "{message}");
+        assert!(message.contains("published abc1234"), "{message}");
+        assert!(
+            message.contains("synced HEAD aaaaaaa on branch sluice-sync"),
+            "{message}"
+        );
+        assert!(message.contains("1 pending change(s) carried"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "previous refs: refs/ext4kit/{}/previous/1/base",
+                harness.label
+            )),
+            "{message}"
+        );
+        // The pre-snapshot froze and thawed exactly once.
+        assert_eq!(harness.freezes(), harness.thaws());
+        assert_eq!(harness.freezes().len(), 1);
+        // One capture and one thin bundle for the one root mapping.
+        assert_eq!(
+            harness.capture.calls(),
+            vec![crate::util::normalize_host_path(&harness.fixture.repo).unwrap()]
+        );
+        let bundles = harness.bundler.calls();
+        assert_eq!(bundles.len(), 1);
+        assert!(!bundles[0].full);
+        assert_eq!(bundles[0].commit, "b".repeat(40));
+        assert_eq!(bundles[0].expected_base, "c".repeat(40));
+        // The rebase saw the captured commit and the base it expected.
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases.len(), 1);
+        assert_eq!(rebases[0].0, harness.label);
+        assert_eq!(rebases[0].1.len(), 1);
+        assert_eq!(rebases[0].1[0].new_base, "b".repeat(40));
+        // The bundle file is gone.
+        assert!(!harness.bundle().exists());
+        assert_eq!(harness.sync_begins().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_failed_pre_sync_snapshot_aborts_unless_forced() {
+        let harness = start_complete(
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::failing(
+                crate::ext4kit::SnapshotFailureKind::Other,
+            )),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_secs(2),
+            None,
+        );
+        let guest = harness.guest_connects();
+        let reply = sync_call(&harness.socket, false);
+        assert!(
+            matches!(&reply, Response::Error { message }
+                if message.contains("pre-sync snapshot") && message.contains("canned failure")),
+            "{reply:?}"
+        );
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        assert_eq!(
+            harness.bundler.calls(),
+            Vec::<crate::repo::BundleSpec>::new()
+        );
+
+        let Response::Ok { message } = sync_call(&harness.socket, true) else {
+            panic!("--force did not carry the sync on");
+        };
+        assert!(
+            message.contains("continuing because --force was passed"),
+            "{message}"
+        );
+        assert_eq!(harness.capture.calls().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_bundle_failure_skips_the_guest_and_the_rebase() {
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::failing("git bundle failed: no objects")),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects();
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(message.contains("git bundle failed"), "{message}");
+        assert_eq!(harness.sync_begins(), Vec::<u64>::new());
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        assert!(!harness.bundle().exists());
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_rebase_failure_is_reported_after_the_guest_applied() {
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::with_result(Err(
+                "refusing to rebase: the baseline includes ignored files".to_owned(),
+            ))),
+        );
+        let guest = harness.guest_connects();
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(
+            message.contains("the capture reached the guest, but the rebase failed"),
+            "{message}"
+        );
+        assert!(message.contains("includes ignored files"), "{message}");
+        assert_eq!(harness.sync_begins().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_capture_budget_failure_skips_the_bundle_and_the_rebase() {
+        let harness = sync_harness(
+            Arc::new(FakeCapture::with_results(vec![Err(
+                "the working-tree capture exceeds its byte budget".to_owned(),
+            )])),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects();
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(
+            message.contains("the working-tree capture failed"),
+            "{message}"
+        );
+        assert!(message.contains("exceeds its byte budget"), "{message}");
+        assert_eq!(
+            harness.bundler.calls(),
+            Vec::<crate::repo::BundleSpec>::new()
+        );
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        assert_eq!(harness.sync_begins(), Vec::<u64>::new());
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_missing_prerequisite_reply_triggers_exactly_one_full_bundle_retry() {
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::MissingOnce);
+        let Response::Ok { message } = sync_call(&harness.socket, false) else {
+            panic!("the retry did not succeed");
+        };
+        assert!(message.contains("synced HEAD"), "{message}");
+        let bundles = harness.bundler.calls();
+        assert_eq!(bundles.len(), 2);
+        assert!(!bundles[0].full);
+        assert!(bundles[1].full);
+        assert_eq!(harness.sync_begins().len(), 2);
+        assert_eq!(harness.rebaser.calls().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    /// A harness whose sandbox maps two repositories at their roots.
+    fn two_repo_harness(sync_timeout: Duration) -> (Harness, [String; 2]) {
+        two_repo_harness_with(sync_timeout, Arc::new(FakeCapture::new()))
+    }
+
+    fn two_repo_harness_with(
+        sync_timeout: Duration,
+        capture: Arc<FakeCapture>,
+    ) -> (Harness, [String; 2]) {
+        use crate::commands::new::{self, NewOptions};
+
+        let fixture = crate::test_support::fixture();
+        let second = crate::repo::tests::init_repo(&fixture.temp.path().join("second"));
+        let options = NewOptions {
+            name: "demo".to_owned(),
+            agent: "test".to_owned(),
+            folders: vec![
+                format!("{}:/work/first", fixture.repo.display()),
+                format!("{}:/work/second", second.display()),
+            ],
+            ..NewOptions::default()
+        };
+        new::run(&fixture.ctx, &options).unwrap();
+        let roots = [
+            crate::util::normalize_host_path(&fixture.repo).unwrap(),
+            crate::util::normalize_host_path(&second).unwrap(),
+        ];
+        let harness = start_in(
+            fixture,
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            capture,
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            sync_timeout,
+            None,
+        );
+        (harness, roots)
+    }
+
+    #[test]
+    fn every_root_mapped_repository_is_shipped_and_rebased_in_one_run() {
+        let (harness, roots) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = sync_call(&harness.socket, false) else {
+            panic!("the sync failed");
+        };
+        assert_eq!(
+            message.matches("synced HEAD").count(),
+            2,
+            "both repositories must sync: {message}"
+        );
+        assert!(!message.contains("failed"), "{message}");
+        assert_eq!(harness.capture.calls(), roots.to_vec());
+        // One attempt per repository, each with its own id.
+        let ids = harness.sync_begin_ids();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        // A single rebase carries both repositories.
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases.len(), 1);
+        let targets: Vec<&str> = rebases[0].1.iter().map(|t| t.root.as_str()).collect();
+        assert_eq!(targets, vec![roots[0].as_str(), roots[1].as_str()]);
+        assert!(!harness.bundle().exists());
+
+        // A second sync never reuses an attempt id from the first.
+        let Response::Ok { .. } = sync_call(&harness.socket, false) else {
+            panic!("the second sync failed");
+        };
+        let ids = harness.sync_begin_ids();
+        assert_eq!(ids.len(), 4);
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "attempt ids repeated: {ids:?}");
+        stop_and_join(harness, guest);
+    }
+
+    fn sync_request(
+        socket: &std::path::Path,
+        target: Option<&str>,
+        commit: Option<&str>,
+    ) -> Response {
+        client::call(
+            socket,
+            &Request::Sync {
+                force: false,
+                target: target.map(str::to_owned),
+                commit: commit.map(str::to_owned),
+            },
+            Duration::from_secs(15),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_target_syncs_only_that_repository() {
+        let (harness, roots) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = sync_request(&harness.socket, Some("/work/second"), None)
+        else {
+            panic!("the sync failed");
+        };
+        assert_eq!(message.matches("synced HEAD").count(), 1, "{message}");
+        assert_eq!(harness.capture.calls(), vec![roots[1].clone()]);
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases.len(), 1);
+        assert_eq!(rebases[0].1.len(), 1);
+        assert_eq!(rebases[0].1[0].root, roots[1]);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_commit_replaces_the_working_tree_capture() {
+        let (harness, roots) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let commit = "e".repeat(40);
+        let Response::Ok { message } =
+            sync_request(&harness.socket, Some("/work/first"), Some(&commit))
+        else {
+            panic!("the sync failed");
+        };
+        assert!(
+            message.contains("synced commit eeeeeee (from --ref) on branch sluice-sync"),
+            "{message}"
+        );
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        assert_eq!(
+            harness.capture.commit_calls(),
+            vec![(roots[0].clone(), commit.clone())]
+        );
+        let begins = harness.sync_begins();
+        assert_eq!(begins.len(), 1);
+        let bundles = harness.bundler.calls();
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].commit, commit);
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases[0].1.len(), 1);
+        assert_eq!(rebases[0].1[0].new_base, commit);
+        assert!(!rebases[0].1[0].dirty);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn an_unknown_target_or_a_commit_without_one_is_refused_before_any_snapshot() {
+        let (harness, _) = two_repo_harness(Duration::from_secs(2));
+        let guest = harness.guest_connects();
+        let reply = sync_request(&harness.socket, Some("/work/nope"), None);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("/work/nope")),
+            "{reply:?}"
+        );
+        let reply = sync_request(&harness.socket, None, Some(&"e".repeat(40)));
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("target")),
+            "{reply:?}"
+        );
+        assert_eq!(harness.freezes().len(), 0);
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn one_failed_repository_of_two_makes_the_run_partially_failed() {
+        let capture = Arc::new(FakeCapture::with_results(vec![
+            Err("the working-tree capture exceeds its byte budget".to_owned()),
+            Ok(crate::ext4kit::fake_captured("second")),
+        ]));
+        let (harness, roots) = two_repo_harness_with(Duration::from_secs(2), capture);
+        let guest = harness.guest_connects();
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a failed repository must fail the run");
+        };
+        assert!(
+            message.contains(&format!("sync of '{}' partially failed", harness.label)),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("{}: failed:", roots[0])),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("{}: synced HEAD", roots[1])),
+            "{message}"
+        );
+        // Only the repository that reached the guest is rebased.
+        let rebases = harness.rebaser.calls();
+        assert_eq!(rebases.len(), 1);
+        let targets: Vec<&str> = rebases[0].1.iter().map(|t| t.root.as_str()).collect();
+        assert_eq!(targets, vec![roots[1].as_str()]);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn an_include_ignored_sandbox_is_refused_before_the_pre_sync_snapshot() {
+        use crate::commands::new;
+
+        let fixture = crate::test_support::fixture();
+        let mut options = crate::test_support::options_for(&fixture.repo, "demo");
+        options.include_ignored = true;
+        new::run(&fixture.ctx, &options).unwrap();
+        let harness = start_in(
+            fixture,
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_secs(2),
+            None,
+        );
+        let guest = harness.guest_connects();
+        let reply = sync_call(&harness.socket, false);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("--include-ignored")),
+            "{reply:?}"
+        );
+        assert!(harness.freezes().is_empty(), "the pre-sync snapshot ran");
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_bundle_of_several_chunks_streams_through_the_backlog() {
+        let size = 3 * sluice_proto::SYNC_CHUNK_BYTES + 5;
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::sized(size)),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects();
+        let Response::Ok { message } = sync_call(&harness.socket, false) else {
+            panic!("the sync failed");
+        };
+        assert!(message.contains("synced HEAD"), "{message}");
+        // The scripted guest reads exactly `bundle_len` bytes of chunks
+        // before it expects `SyncEnd`.
+        assert_eq!(harness.sync_begins(), vec![size as u64]);
+        assert_eq!(harness.rebaser.calls().len(), 1);
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_rejected_begin_stops_the_stream_early() {
+        let chunks = 32;
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::sized(chunks * sluice_proto::SYNC_CHUNK_BYTES)),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::RejectBegin);
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(message.contains("failed: rejected"), "{message}");
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        // Give any chunk still queued time to arrive before counting.
+        std::thread::sleep(Duration::from_millis(200));
+        let (sent, ends) = harness.stray_sync_frames();
+        assert!(sent < chunks, "the whole bundle was sent: {sent} chunks");
+        assert_eq!(ends, 0, "a refused stream must not be finished");
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_guest_too_slow_to_take_the_bundle_hits_the_transfer_budget() {
+        // 2 MiB at the minimum rate is 2 s, plus the 200 ms sync timeout;
+        // the guest stops reading for longer. The bundle is far bigger
+        // than a socket buffer once encoded, so the writer stays blocked.
+        let harness = start_complete(
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::sized(2 * sluice_proto::SYNC_CHUNK_BYTES)),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_millis(200),
+            None,
+        );
+        let guest =
+            harness.guest_connects_full(Thaw::Confirm, SyncAnswer::Stall(Duration::from_secs(4)));
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(
+            message.contains("did not accept the bundle within 2 s"),
+            "{message}"
+        );
+        assert!(message.contains("nothing was applied"), "{message}");
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_timeout_stops_the_run_before_the_next_repository() {
+        let (harness, roots) = two_repo_harness(Duration::from_millis(200));
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::Silence);
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository timeout must fail the run");
+        };
+        assert!(
+            message.contains("did not finish the sync within"),
+            "{message}"
+        );
+        assert!(message.contains("may still apply it"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "{}: failed: not attempted: the guest was still applying",
+                roots[1]
+            )),
+            "{message}"
+        );
+        // The second repository was neither captured nor sent.
+        assert_eq!(harness.capture.calls(), vec![roots[0].clone()]);
+        assert_eq!(harness.sync_begin_ids().len(), 1);
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        assert!(!harness.bundle().exists(), "the bundle file survived");
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_sandbox_with_nothing_to_sync_is_refused_before_the_snapshot() {
+        use crate::commands::new::{self, NewOptions};
+
+        let fixture = crate::test_support::fixture();
+        let sub = fixture.repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let options = NewOptions {
+            name: "demo".to_owned(),
+            agent: "test".to_owned(),
+            folders: vec![format!("{}:/work/sub", sub.display())],
+            ..NewOptions::default()
+        };
+        new::run(&fixture.ctx, &options).unwrap();
+        let harness = start_in(
+            fixture,
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_secs(2),
+            None,
+        );
+        let guest = harness.guest_connects();
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a sync with nothing to sync must be refused");
+        };
+        assert!(message.contains("only by subfolders"), "{message}");
+        assert!(message.contains("nothing to sync"), "{message}");
+        assert_eq!(harness.freezes().len(), 0, "the guest was frozen anyway");
+        assert_eq!(harness.capture.calls(), Vec::<String>::new());
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_sync_is_refused_while_a_snapshot_runs() {
+        let harness = start_with(
+            Arc::new(crate::ext4kit::FakeSnapshotter::new().delaying(Duration::from_millis(500))),
+            sync_settings(),
+        );
+        let guest = harness.guest_connects();
+        let socket = harness.socket.clone();
+        let first = std::thread::spawn(move || {
+            client::snapshot(&socket, &sluice_proto::rpc::SnapshotRequest::default()).unwrap()
+        });
+        wait_until(|| !harness.freezes().is_empty());
+        let reply = sync_call(&harness.socket, false);
+        assert!(
+            matches!(&reply, Response::Error { message }
+                if message.contains("snapshot of this sandbox is already running")),
+            "{reply:?}"
+        );
+        assert!(matches!(first.join().unwrap(), Response::Ok { .. }));
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_snapshot_is_refused_while_a_sync_waits_for_the_guest() {
+        let harness = start_complete(
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_secs(2),
+            None,
+        );
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::Silence);
+        let socket = harness.socket.clone();
+        let sync = std::thread::spawn(move || sync_call(&socket, false));
+        wait_until(|| !harness.sync_begins().is_empty());
+        let reply = snapshot(&harness.socket);
+        assert!(
+            matches!(&reply, Response::Error { message }
+                if message.contains("sync of this sandbox is already running")),
+            "{reply:?}"
+        );
+        // The silent guest times the sync out, which fails the run.
+        assert!(matches!(sync.join().unwrap(), Response::Error { .. }));
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_hostile_guest_error_is_capped_and_stripped() {
+        let hostile = format!(
+            "\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\u{0}{}",
+            "A".repeat(100_000)
+        );
+        let harness = sync_harness(
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+        );
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::FailWith(hostile));
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository failure must fail the run");
+        };
+        assert!(message.contains("red"), "{message}");
+        assert!(!message.contains('\u{1b}'), "an escape survived");
+        assert!(!message.contains('\u{0}'), "a control survived");
+        assert!(message.len() < 20_000, "{}", message.len());
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_guest_that_never_answers_times_out() {
+        let harness = start_complete(
+            None,
+            Arc::new(crate::ext4kit::FakeSnapshotter::new()),
+            Arc::new(FakeCapture::new()),
+            Arc::new(FakeBundler::new()),
+            Arc::new(FakeRebaser::new()),
+            sync_settings(),
+            Duration::from_millis(200),
+            None,
+        );
+        let guest = harness.guest_connects_full(Thaw::Confirm, SyncAnswer::Silence);
+        let Response::Error { message } = sync_call(&harness.socket, false) else {
+            panic!("a per-repository timeout must fail the run");
+        };
+        assert!(
+            message.contains("did not finish the sync within"),
+            "{message}"
+        );
+        assert_eq!(
+            harness.rebaser.calls(),
+            Vec::<(String, Vec<crate::ext4kit::RebaseTarget>)>::new()
+        );
+        assert!(!harness.bundle().exists(), "the bundle file survived");
+        stop_and_join(harness, guest);
+    }
+
+    #[test]
+    fn a_sync_of_a_stopped_vm_is_refused() {
+        let harness = start();
+        let guest = harness.guest_connects();
+        assert!(harness.fake.exit(Some(0)));
+        wait_until(|| status(&harness.socket).vm == VmState::Stopped);
+        let reply = sync_call(&harness.socket, false);
+        assert!(
+            matches!(&reply, Response::Error { message } if message.contains("sluice start demo")),
             "{reply:?}"
         );
         stop_and_join(harness, guest);

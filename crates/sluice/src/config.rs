@@ -24,6 +24,7 @@ pub const DEFAULT_CONFIG: &str = r#"# sluice configuration.
 # freeze_host_timeout_ms = 30000
 # freeze_guest_deadline_ms = 45000
 # snapshot_retries = 1
+# sync_timeout_ms = 120000
 
 # Resources are per sandbox: --cpu, --mem and --size (or the built-in
 # defaults) decide each sandbox's Resources, recorded in sandbox.toml.
@@ -64,6 +65,9 @@ pub struct Defaults {
     /// Retries for `Unstable`, `FreezeLost` and `Concurrent`.
     #[serde(default = "default_snapshot_retries")]
     pub snapshot_retries: u8,
+    /// How long the supervisor waits for the guest to apply one sync bundle.
+    #[serde(default = "default_sync_timeout_ms")]
+    pub sync_timeout_ms: u64,
 }
 
 const fn default_host_timeout_ms() -> u64 {
@@ -78,12 +82,17 @@ const fn default_snapshot_retries() -> u8 {
     1
 }
 
+const fn default_sync_timeout_ms() -> u64 {
+    120_000
+}
+
 impl Default for Defaults {
     fn default() -> Self {
         Self {
             freeze_host_timeout_ms: default_host_timeout_ms(),
             freeze_guest_deadline_ms: default_guest_deadline_ms(),
             snapshot_retries: default_snapshot_retries(),
+            sync_timeout_ms: default_sync_timeout_ms(),
         }
     }
 }
@@ -148,6 +157,9 @@ impl Config {
         }
         if self.defaults.snapshot_retries > 3 {
             bail!("defaults.snapshot_retries must be 3 or less");
+        }
+        if self.defaults.sync_timeout_ms == 0 {
+            bail!("defaults.sync_timeout_ms must be at least 1");
         }
         for (id, agent) in &self.agents {
             validate_agent_id(id)?;

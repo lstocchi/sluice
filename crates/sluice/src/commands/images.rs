@@ -1,10 +1,11 @@
 //! `sluice images`: the cached root disks that `new` copies.
 //!
-//! Pulling goes through ext4kit's image import (`create --from`), which
-//! uses an image already present in a local Podman or Docker engine and
-//! otherwise fetches it anonymously from its OCI registry; no container
-//! engine is required. The cache is keyed by agent and image tag; a
-//! sandbox never shares a root disk with another.
+//! Pulling goes through ext4kit's library image import (`api::create`
+//! with a base image), which uses an image already present in a local
+//! Podman or Docker engine and otherwise fetches it anonymously from its
+//! OCI registry; no container engine and no `ext4kit` binary are required.
+//! The cache is keyed by agent and image tag; a sandbox never shares a
+//! root disk with another.
 
 use anyhow::{Context as _, Result, bail};
 use std::fmt::Write as _;

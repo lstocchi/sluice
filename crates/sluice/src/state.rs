@@ -29,7 +29,17 @@ pub struct Sandbox {
     pub agent_tag: Option<String>,
     /// The fully resolved OCI image reference.
     pub image: String,
+    /// The work image's filesystem UUID as 32 lower-case hex digits, the
+    /// compact form `blkid` hyphenates. The guest compares it against the
+    /// mounted superblock (`sluice.work_uuid`) so it never formats a
+    /// different disk.
+    pub work_uuid: String,
     pub created_unix: u64,
+    /// Whether the tracked baseline included gitignored files. A sync
+    /// cannot reproduce such a baseline (a working-tree capture never
+    /// contains ignored files), so it is refused for these sandboxes.
+    #[serde(default)]
+    pub include_ignored: bool,
     pub resources: Resources,
     #[serde(default)]
     pub folders: Vec<Folder>,
@@ -87,6 +97,7 @@ impl Sandbox {
     pub fn validate(&self) -> Result<()> {
         SluiceHome::validate_name(&self.name)?;
         validate_label(&self.label)?;
+        validate_work_uuid(&self.work_uuid)?;
         if self.agent.is_empty() {
             bail!("sandbox agent cannot be empty");
         }
@@ -106,7 +117,7 @@ impl Sandbox {
             bail!("sandbox must map at least one folder");
         }
         // The targets are compared in normalized form, so `"/work/src"`
-        // and `"/work/src/"` collide and `"/work"` cannot nest a mapping.
+        // and `"/work/src/"` collide and no target may nest inside another.
         // This mirrors what `new` enforces before it writes the file.
         let mut targets: Vec<String> = Vec::with_capacity(self.folders.len());
         for folder in &self.folders {
@@ -144,6 +155,22 @@ impl Sandbox {
         }
         Ok(())
     }
+}
+
+/// The work image's filesystem UUID as `sluice.work_uuid` carries it: 32
+/// lower-case hex digits, no hyphens. Also used by the VMM child before the
+/// value becomes a kernel argument, because the command line's parser
+/// splits on whitespace and anything else could add arguments such as a
+/// different `init=`.
+pub(crate) fn validate_work_uuid(uuid: &str) -> Result<()> {
+    if uuid.len() == 32
+        && uuid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Ok(());
+    }
+    bail!("work_uuid must be 32 lower-case hex digits: {uuid}")
 }
 
 /// A label is a git ref component and a directory component.
@@ -304,7 +331,9 @@ mod tests {
             agent: "claude-code".to_owned(),
             agent_tag: None,
             image: "ghcr.io/x/y:1".to_owned(),
+            work_uuid: "0123456789abcdef0123456789abcdef".to_owned(),
             created_unix: 1,
+            include_ignored: false,
             resources: Resources {
                 cpu: 4,
                 mem_mib: 4096,
@@ -358,11 +387,16 @@ mod tests {
 
     #[test]
     fn hand_edited_mappings_cannot_nest_or_escape_their_confinement() {
+        // The mount point is the image root, not a folder target.
+        let mut root = sandbox("demo", "demo-3f9a1c");
+        root.folders[0].target = "/work".to_owned();
+        assert!(root.validate().is_err());
+
         let mut nested = sandbox("demo", "demo-3f9a1c");
-        nested.folders[0].target = "/work".to_owned();
+        nested.folders[0].target = "/work/src".to_owned();
         nested.folders.push(Folder {
             host: nested.folders[0].host.clone(),
-            target: "/work/src".to_owned(),
+            target: "/work/src/nested".to_owned(),
             repo: nested.folders[0].repo.clone(),
         });
         assert!(nested.validate().is_err());

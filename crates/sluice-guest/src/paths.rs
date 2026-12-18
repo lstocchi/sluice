@@ -5,11 +5,16 @@
 //! without a VM.
 
 use anyhow::{Result, bail};
+use sluice_proto::WORK_MOUNT_POINT;
 
-/// Whether `path` is `/work` or a descendant without `.`/`..` components.
+/// Whether `path` is [`WORK_MOUNT_POINT`] or a descendant without
+/// `.`/`..` components.
 #[must_use]
 pub fn is_work_path(path: &str) -> bool {
-    if path != "/work" && !path.starts_with("/work/") {
+    let is_below = path
+        .strip_prefix(WORK_MOUNT_POINT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if !is_below {
         return false;
     }
     !path
@@ -24,11 +29,11 @@ pub fn validate_boot_paths(workdirs: &[String], cwd: &str) -> Result<()> {
     }
     for dir in workdirs {
         if !is_work_path(dir) {
-            bail!("mapped target is not a safe /work path: {dir}");
+            bail!("mapped target is not a safe {WORK_MOUNT_POINT} path: {dir}");
         }
     }
     if !is_work_path(cwd) {
-        bail!("agent working directory is not a safe /work path: {cwd}");
+        bail!("agent working directory is not a safe {WORK_MOUNT_POINT} path: {cwd}");
     }
     if !workdirs.iter().any(|dir| dir == cwd) {
         bail!("agent working directory {cwd} is not one of the mapped targets");
