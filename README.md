@@ -157,6 +157,15 @@ sluice stop demo
 sluice rm demo                             # final snapshot, recovery boot if needed
 ```
 
+`--folder` takes a host directory and, optionally, the guest directory it
+fills: `--folder C:/src` copies the folder to `/work/src` (its name),
+`--folder C:/src:/app` copies it to `/work/app`, and
+`--folder C:/src:/work/app` is accepted as already qualified, so a path
+copied from the agent's session works as is. Targets name the work disk,
+which the guest mounts at `/work`. `/` and `/work` are both refused: each
+names the root of the work disk, and a folder cannot become the
+filesystem root.
+
 `images pull` imports through ext4kit's `create --from`: an image already
 present in a local Podman or Docker engine is used first, otherwise it is
 fetched anonymously from the OCI registry. An import is written to a

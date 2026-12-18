@@ -28,8 +28,11 @@ pub enum CliCommand {
         #[arg(long)]
         agent: String,
 
-        /// Host folder, optionally with its /work target.
-        #[arg(long = "folder", value_name = "HOST[:/work/PATH]")]
+        /// Host folder, optionally with the guest directory it fills. The
+        /// path is placed inside the sandbox's work disk: /app is stored
+        /// as /work/app, and / names no directory (a folder cannot be the
+        /// work disk's root). Without a path the folder's name is used.
+        #[arg(long = "folder", value_name = "HOST[:/PATH]")]
         folders: Vec<String>,
 
         /// Work-disk size in GiB. Defaults to the folders' size plus
@@ -277,7 +280,7 @@ mod tests {
             "--agent",
             "claude-code",
             "--folder",
-            "C:/src:/work/src",
+            "C:/src:/src",
             "--size",
             "2",
             "--cpu",
@@ -311,7 +314,7 @@ mod tests {
         };
         assert_eq!(name, "demo");
         assert_eq!(agent, "claude-code");
-        assert_eq!(folders, ["C:/src:/work/src"]);
+        assert_eq!(folders, ["C:/src:/src"]);
         assert_eq!(size_gib, Some(2));
         assert_eq!(cpu, Some(2));
         assert_eq!(mem, Some(1024));

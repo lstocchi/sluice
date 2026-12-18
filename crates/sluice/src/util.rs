@@ -1,6 +1,7 @@
 //! Small helpers shared by the state, config and command modules.
 
 use anyhow::{Context as _, Result, bail};
+use sluice_proto::WORK_MOUNT_POINT;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -82,17 +83,63 @@ pub fn normalize_image_path(path: &str) -> Result<String> {
     })
 }
 
-/// Rejects a normalized image target that is not strictly below `/work`,
-/// where the guest mounts the work disk. Both `new` and `sandbox.toml`
-/// validation call this after [`normalize_image_path`], so a hand-edited
-/// state file cannot map a folder outside the work disk.
+/// Maps the target the user gives on the command line to the path sluice
+/// stores. Targets name guest paths without the work disk's mount point:
+/// `/app` becomes `/work/app`, while a path that already names the disk
+/// (`/work/app`) is kept as it is.
 ///
-/// `/work` itself is refused: it is the work image's root, which holds
-/// `lost+found` and is the filesystem rather than an entry a folder can
-/// become, so ext4kit's exact targets (`HostPath::at`) cannot name it.
+/// Returns `None` when the path names the disk root itself (`/` or
+/// `/work`): that is the filesystem, which already holds `lost+found`, not
+/// an entry a folder can become, so ext4kit's exact targets
+/// (`HostPath::at`) cannot name it. The caller refuses it with a message
+/// that names the offending `--folder`. A name that merely starts with the
+/// mount point but is not below it (`/workspace`) is placed at
+/// `/work/workspace`, like any other path.
+pub fn work_target(guest_path: &str) -> Result<Option<String>> {
+    let path = normalize_image_path(guest_path)?;
+    if path == "/" || path == WORK_MOUNT_POINT {
+        return Ok(None);
+    }
+    if path
+        .strip_prefix(WORK_MOUNT_POINT)
+        .is_some_and(|rest| rest.starts_with('/'))
+    {
+        Ok(Some(path))
+    } else {
+        Ok(Some(format!("{WORK_MOUNT_POINT}{path}")))
+    }
+}
+
+/// The target a folder gets when `--folder` names none: its host name,
+/// directly below the mount point. Unlike [`work_target`] it never strips
+/// the mount point, so a host folder named `work` lands at `/work/work`
+/// rather than being mistaken for the disk root.
+pub fn default_work_target(name: &str) -> Result<String> {
+    normalize_image_path(&format!("{WORK_MOUNT_POINT}/{name}"))
+}
+
+/// Rejects a stored, normalized image target that is not strictly below
+/// [`WORK_MOUNT_POINT`], where the guest mounts the work disk.
+/// `sandbox.toml` validation calls this after [`normalize_image_path`], so
+/// a hand-edited state file cannot map a folder outside the work disk.
+/// Targets typed on the command line never reach it unqualified:
+/// [`work_target`] and [`default_work_target`] already place them below the
+/// mount point, so the message speaks to someone editing the state file,
+/// where targets are stored fully qualified.
+///
+/// The mount point itself is refused: it is the work image's root, which
+/// holds `lost+found` and is the filesystem rather than an entry a folder
+/// can become, so ext4kit's exact targets (`HostPath::at`) cannot name it.
 pub fn require_work_target(target: &str) -> Result<()> {
-    if target.strip_prefix("/work/").is_none_or(str::is_empty) {
-        bail!("folder target must be a path below /work, such as /work/src: {target}");
+    let below = target
+        .strip_prefix(WORK_MOUNT_POINT)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| !rest.is_empty());
+    if !below {
+        bail!(
+            "stored folder target must be a path below {WORK_MOUNT_POINT}, \
+             such as {WORK_MOUNT_POINT}/src: {target}"
+        );
     }
     Ok(())
 }
@@ -249,7 +296,7 @@ fn create_temp_file(parent: &Path, file_name: &OsStr) -> Result<(PathBuf, fs::Fi
     )
 }
 
-/// Splits `HOST[:/work/PATH]` at the last `:/` that is not a Windows drive
+/// Splits `HOST[:/PATH]` at the last `:/` that is not a Windows drive
 /// prefix, mirroring ext4kit's `--add` parser. With no target the second
 /// element is `None`; the caller derives the default from the host name.
 #[must_use]
@@ -390,6 +437,36 @@ mod tests {
         for outside in ["/", "/work", "/work/", "/etc", "/workflow"] {
             assert!(require_work_target(outside).is_err(), "{outside}");
         }
+    }
+
+    #[test]
+    fn guest_paths_are_placed_below_the_work_mount_point() {
+        let mapped = |path: &str| work_target(path).unwrap();
+        assert_eq!(mapped("/app").as_deref(), Some("/work/app"));
+        assert_eq!(mapped("/app/sub").as_deref(), Some("/work/app/sub"));
+        // A name that only shares the prefix is placed below the mount
+        // point, not mistaken for an already-qualified target.
+        assert_eq!(mapped("/workspace").as_deref(), Some("/work/workspace"));
+        // An already-qualified target is kept.
+        assert_eq!(mapped("/work/app").as_deref(), Some("/work/app"));
+        // Normalization happens before mapping.
+        assert_eq!(mapped("/app/").as_deref(), Some("/work/app"));
+        assert_eq!(mapped("//app//sub").as_deref(), Some("/work/app/sub"));
+        for root in ["/", "//", "/work", "/work/"] {
+            assert_eq!(mapped(root), None, "{root} names the disk root");
+        }
+        assert!(work_target("app").is_err(), "a relative path is refused");
+        assert!(
+            work_target("/app/../etc").is_err(),
+            "a path with '..' is refused"
+        );
+    }
+
+    #[test]
+    fn a_default_target_never_strips_the_mount_point() {
+        assert_eq!(default_work_target("src").unwrap(), "/work/src");
+        // A host folder named like the mount point is a name of its own.
+        assert_eq!(default_work_target("work").unwrap(), "/work/work");
     }
 
     #[test]

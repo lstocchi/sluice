@@ -68,8 +68,8 @@ const MIN_TRANSFER_BYTES_PER_SEC: u64 = 1024 * 1024;
 
 /// What a guest that may have applied a bundle the host gave up on leaves
 /// behind, and what to do about it.
-const MAYBE_APPLIED: &str = "/work would then hold the host's tree while the review \
-     chain still starts from the old base, so the next snapshot would show the \
+const MAYBE_APPLIED: &str = "the work disk would then hold the host's tree while the \
+     review chain still starts from the old base, so the next snapshot would show the \
      host's changes as the agent's. Run `sluice sync` again once the guest is idle";
 
 /// How long streaming one bundle may take before the sync gives up.

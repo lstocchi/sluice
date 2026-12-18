@@ -156,7 +156,8 @@ where
     // reuse the component-aware check the boot path validation uses.
     if !paths::is_work_path(&spec.cwd) || !cwd.is_dir() {
         bail!(
-            "agent working directory is not a directory under /work: {}",
+            "agent working directory is not a directory under {}: {}",
+            sluice_proto::WORK_MOUNT_POINT,
             spec.cwd
         );
     }

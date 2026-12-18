@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sluice_proto::{AgentState, GuestMode, Message, VmState};
+use sluice_proto::{AgentState, GuestMode, Message, VmState, WORK_MOUNT_POINT};
 
 use crate::channel::{Connection, Sender as ChannelSender, VsockStream, WelcomeInfo, handshake};
 use crate::cmdline::GuestConfig;
@@ -154,7 +154,8 @@ pub fn run() -> Result<()> {
     thread::spawn(move || reap_children(&reaper_tx));
 
     let freezer: Arc<dyn freeze::WorkFreezer> = Arc::new(
-        freeze::LinuxFreezer::open("/work").context("cannot open /work for freeze ioctls")?,
+        freeze::LinuxFreezer::open(WORK_MOUNT_POINT)
+            .with_context(|| format!("cannot open {WORK_MOUNT_POINT} for freeze ioctls"))?,
     );
     let book = Arc::new(Mutex::new(freeze::LeaseBook::new()));
     let notify_sender = sender.clone();

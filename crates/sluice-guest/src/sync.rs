@@ -21,6 +21,7 @@
 
 use sluice_proto::{
     MAX_SYNC_BUNDLE_BYTES, SYNC_BRANCH, SYNC_CHUNK_BYTES, SYNC_REF_PREFIX, SyncFailureKind,
+    WORK_MOUNT_POINT,
 };
 use std::fs;
 use std::io::Write as _;
@@ -113,7 +114,7 @@ impl SyncHandler {
     #[must_use]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn new(label: impl Into<String>, temp_dir: PathBuf, workdirs: Vec<String>) -> Self {
-        Self::with_root(label, temp_dir, workdirs, PathBuf::from("/work"))
+        Self::with_root(label, temp_dir, workdirs, PathBuf::from(WORK_MOUNT_POINT))
     }
 
     fn with_root(
@@ -146,7 +147,7 @@ impl SyncHandler {
 
     /// The host path behind a validated guest workdir.
     fn resolve(&self, workdir: &str) -> PathBuf {
-        let rest = workdir.strip_prefix("/work").unwrap_or(workdir);
+        let rest = workdir.strip_prefix(WORK_MOUNT_POINT).unwrap_or(workdir);
         self.work_root.join(rest.trim_start_matches('/'))
     }
 
@@ -180,7 +181,7 @@ impl SyncHandler {
         }
         if !paths::is_work_path(workdir) {
             return Err(Failure::bad(format!(
-                "the sync workdir is not a safe /work path: {workdir}"
+                "the sync workdir is not a safe {WORK_MOUNT_POINT} path: {workdir}"
             )));
         }
         if !self.workdirs.iter().any(|dir| dir == workdir) {

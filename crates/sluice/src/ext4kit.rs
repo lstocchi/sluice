@@ -15,6 +15,7 @@
 
 use anyhow::{Context as _, Result, bail};
 use ext4kit::api::Gate;
+use sluice_proto::WORK_MOUNT_POINT;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -86,16 +87,17 @@ impl<T: WorkDiskBuilder + ?Sized> WorkDiskBuilder for std::sync::Arc<T> {
 /// `/work/src` inside the image, i.e. `/work/work/src` in the guest, and
 /// the agent's configured working directory would not exist.
 ///
-/// A target outside `/work` is returned unchanged. The suffix must start
-/// with `/` for the same reason: `"/workspace"` also begins with `"/work"`,
-/// and stripping blindly would turn it into the relative path `"space"`.
+/// A target outside [`WORK_MOUNT_POINT`] is returned unchanged. The suffix
+/// must start with `/` for the same reason: `"/workspace"` also begins with
+/// `"/work"`, and stripping blindly would turn it into the relative path
+/// `"space"`.
 ///
-/// Validated targets are strictly below `/work`
+/// Validated targets are strictly below the mount point
 /// ([`require_work_target`](crate::util::require_work_target)), so the
 /// result names an entry below the image root, as `HostPath::at` requires.
 #[must_use]
 pub fn image_target(guest_target: &str) -> &str {
-    match guest_target.strip_prefix("/work") {
+    match guest_target.strip_prefix(WORK_MOUNT_POINT) {
         Some("") => "/",
         Some(rest) if rest.starts_with('/') => rest,
         _ => guest_target,

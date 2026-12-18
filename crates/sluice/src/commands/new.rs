@@ -22,9 +22,9 @@ use crate::repo;
 use crate::secrets::{env_key, sandbox_prefix};
 use crate::state::{CredentialRef, EnvSecret, Folder, Resources, Sandbox, StoredSecrets};
 use crate::util::{
-    format_mib, last_component, normalize_credential_guest, normalize_host_path,
-    normalize_image_path, now_unix, require_absolute_host, require_work_target, split_folder_spec,
-    targets_overlap,
+    default_work_target, format_mib, last_component, normalize_credential_guest,
+    normalize_host_path, now_unix, require_absolute_host, split_folder_spec, targets_overlap,
+    work_target,
 };
 
 /// CPU count when `--cpu` is omitted.
@@ -37,7 +37,8 @@ const DEFAULT_MEM_MIB: u32 = 4096;
 pub struct NewOptions {
     pub name: String,
     pub agent: String,
-    /// `HOST[:/work/PATH]` entries.
+    /// `HOST[:/PATH]` entries; `/PATH` names a directory inside the work
+    /// disk, so `/app` is stored as `/work/app`.
     pub folders: Vec<String>,
     /// Work-disk size override in GiB.
     pub size_gib: Option<u32>,
@@ -343,11 +344,20 @@ fn plan_folders(specs: &[String]) -> Result<Vec<PlannedFolder>> {
         }
         let repository = repo::discover_repo(&host_path)?;
 
+        // A target names a guest path without the work disk's mount point;
+        // `work_target` places it below that mount point. Omitting the
+        // target names the host folder's basename there.
+        let name = last_component(&host_path)?;
         let target = match target {
-            Some(target) => normalize_image_path(target)?,
-            None => normalize_image_path(&format!("/work/{}", last_component(&host_path)?))?,
+            Some(target) => work_target(target)?.with_context(|| {
+                format!(
+                    "--folder {spec} needs a directory name: a folder cannot be the \
+                     root of the work disk; use {host}:/{name} (the default) or \
+                     {host}:/app, for example"
+                )
+            })?,
+            None => default_work_target(name)?,
         };
-        require_work_target(&target)?;
         for existing in &planned {
             if targets_overlap(&existing.folder.target, &target) {
                 bail!(
@@ -728,19 +738,47 @@ mod tests {
     }
 
     #[test]
-    fn folder_targets_must_be_below_work() {
+    fn a_guest_path_is_placed_inside_the_work_disk() {
         let fixture = fixture();
-        // `/work` itself is the work image's root, not a folder target.
-        for target in ["/", "/work", "/etc", "/workflow"] {
-            let options = NewOptions {
-                name: "demo".to_owned(),
-                agent: "test".to_owned(),
-                folders: vec![format!("{}:{target}", fixture.repo.display())],
-                ..NewOptions::default()
-            };
-            let error = run(&fixture.ctx, &options).unwrap_err().to_string();
-            assert!(error.contains("below /work"), "{target}: {error}");
+        for (given, stored) in [
+            ("/app", "/work/app"),
+            ("/app/sub", "/work/app/sub"),
+            // A path that merely starts with the mount point is a name of
+            // its own, not an already-qualified target.
+            ("/workspace", "/work/workspace"),
+            // An already-qualified target is kept as it is.
+            ("/work/app", "/work/app"),
+        ] {
+            let planned = plan_folders(&[format!("{}:{given}", fixture.repo.display())]).unwrap();
+            assert_eq!(planned[0].folder.target, stored, "{given}");
         }
+    }
+
+    #[test]
+    fn the_work_disk_root_cannot_be_a_folder_target() {
+        let fixture = fixture();
+        // The root is the filesystem itself and holds lost+found, so a
+        // folder cannot become it.
+        for target in ["/", "//", "/work", "/work/"] {
+            let spec = format!("{}:{target}", fixture.repo.display());
+            let error = plan_folders(std::slice::from_ref(&spec))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("root of the work disk"), "{target}: {error}");
+            // The message names the offending mapping and suggests the
+            // default, without asking the user to know the mount point.
+            assert!(error.contains(&format!("--folder {spec}")), "{error}");
+            assert!(error.contains(":/repo (the default)"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_host_folder_named_work_defaults_below_the_mount_point() {
+        let fixture = fixture();
+        let host = fixture.repo.join("work");
+        fs::create_dir(&host).unwrap();
+        let planned = plan_folders(&[host.display().to_string()]).unwrap();
+        assert_eq!(planned[0].folder.target, "/work/work");
     }
 
     #[test]

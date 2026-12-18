@@ -22,6 +22,13 @@ pub use channel::{
 /// as `sluice.vsock_port`, so both ends read one constant.
 pub const GUEST_VSOCK_PORT: u32 = 1024;
 
+/// The guest directory the work disk is mounted at. Folder targets and the
+/// agent's working directory are paths below it, and the host maps a target
+/// to its image path by stripping this prefix. The guest mounts the disk
+/// here and the host stores every target below it, so both ends name the
+/// mount point through this constant rather than repeating the literal.
+pub const WORK_MOUNT_POINT: &str = "/work";
+
 /// The state of a sandbox's VM, as the supervisor reports it.
 ///
 /// The first three variants are the supervisor's own state; `Crashed` is

@@ -5,9 +5,12 @@
 //! command line names.
 
 use anyhow::{Context as _, Result, bail};
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use sluice_proto::WORK_MOUNT_POINT;
 
 use crate::cmdline::GuestConfig;
 use crate::superblock::{
@@ -21,21 +24,22 @@ pub struct Mount {
 }
 
 impl Mount {
-    /// Unmounts `/work`. Unmounting something that is not mounted is
-    /// treated as success.
+    /// Unmounts [`WORK_MOUNT_POINT`]. Unmounting something that is not
+    /// mounted is treated as success.
     #[allow(unsafe_code)] // one umount2(2) call, with its safety argument below
     pub fn unmount(&mut self) -> Result<()> {
         if !self.mounted {
             return Ok(());
         }
-        let target = c"/work";
-        // SAFETY: the path is a static NUL-terminated C string, and
-        // umount2 reads only that string.
+        let target =
+            CString::new(WORK_MOUNT_POINT).expect("the work mount point contains no NUL byte");
+        // SAFETY: `target` is a NUL-terminated C string that outlives the
+        // call, and umount2 reads only that string.
         let result = unsafe { libc::umount2(target.as_ptr(), 0) };
         if result < 0 {
             let error = std::io::Error::last_os_error();
             if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
-                bail!("cannot unmount /work: {error}");
+                bail!("cannot unmount {WORK_MOUNT_POINT}: {error}");
             }
         }
         self.mounted = false;
@@ -52,16 +56,19 @@ impl Drop for Mount {
 }
 
 /// Scans block devices, picks the configured work volume and mounts it at
-/// `/work`.
+/// [`WORK_MOUNT_POINT`].
 pub fn mount_work(config: &GuestConfig) -> Result<Mount> {
     let volumes = scan_volumes()?;
     let device = pick_volume(&volumes, config)?.to_path_buf();
-    eprintln!("sluice-guest: mounting {} at /work", device.display());
+    eprintln!(
+        "sluice-guest: mounting {} at {WORK_MOUNT_POINT}",
+        device.display()
+    );
     crate::init::mount_filesystem(
         device
             .to_str()
             .with_context(|| format!("{} is not UTF-8", device.display()))?,
-        Path::new("/work"),
+        Path::new(WORK_MOUNT_POINT),
         "ext4",
         None,
         0,
