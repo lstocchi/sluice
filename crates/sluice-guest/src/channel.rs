@@ -328,6 +328,9 @@ mod tests {
     fn version_and_mode_mismatches_are_refused() {
         let (result, _) = run_handshake(&[welcome(GuestMode::Run, PROTOCOL_VERSION + 1)]);
         assert!(result.unwrap_err().to_string().contains("version mismatch"));
+        // A version-2 guest predates the sync frames.
+        let (result, _) = run_handshake(&[welcome(GuestMode::Run, 2)]);
+        assert!(result.unwrap_err().to_string().contains("version mismatch"));
         let (result, _) = run_handshake(&[welcome(GuestMode::Recover, PROTOCOL_VERSION)]);
         assert!(
             result

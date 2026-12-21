@@ -9,6 +9,8 @@
 #[cfg(any(test, target_os = "linux"))]
 mod channel;
 #[cfg(any(test, target_os = "linux"))]
+mod children;
+#[cfg(any(test, target_os = "linux"))]
 mod cmdline;
 #[cfg(any(test, target_os = "linux"))]
 mod credentials;
@@ -18,6 +20,8 @@ mod freeze;
 mod paths;
 #[cfg(any(test, target_os = "linux"))]
 mod superblock;
+#[cfg(any(test, target_os = "linux"))]
+mod sync;
 
 #[cfg(target_os = "linux")]
 mod agent;

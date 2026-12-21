@@ -8,17 +8,17 @@
 
 use anyhow::{Context as _, Result, bail};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sluice_proto::{AgentState, GuestMode, Message, VmState};
+use sluice_proto::{AgentState, GuestMode, Message, VmState, WORK_MOUNT_POINT};
 
 use crate::channel::{Connection, Sender as ChannelSender, VsockStream, WelcomeInfo, handshake};
 use crate::cmdline::GuestConfig;
-use crate::{agent, credentials, freeze, init, mount, network, paths};
+use crate::{agent, children, credentials, freeze, init, mount, network, paths, sync};
 
 enum Event {
     Host(Message),
@@ -40,6 +40,9 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long the exit report waits for the terminal's reader to reach EOF.
 const LOG_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// Where a sync bundle is spooled. It is outside `/work`, so the bundle is
+/// never part of the tracked tree, and the root filesystem is writable.
+const SYNC_TEMP_DIR: &str = "/tmp";
 
 /// The agent's process and its last reported state. The pid is only set
 /// while the process exists; the state outlives it, so a `Status` query
@@ -151,7 +154,8 @@ pub fn run() -> Result<()> {
     thread::spawn(move || reap_children(&reaper_tx));
 
     let freezer: Arc<dyn freeze::WorkFreezer> = Arc::new(
-        freeze::LinuxFreezer::open("/work").context("cannot open /work for freeze ioctls")?,
+        freeze::LinuxFreezer::open(WORK_MOUNT_POINT)
+            .with_context(|| format!("cannot open {WORK_MOUNT_POINT} for freeze ioctls"))?,
     );
     let book = Arc::new(Mutex::new(freeze::LeaseBook::new()));
     let notify_sender = sender.clone();
@@ -166,6 +170,11 @@ pub fn run() -> Result<()> {
     );
 
     let mut agents = AgentTracker::default();
+    let mut sync = sync::SyncHandler::new(
+        config.sandbox.clone(),
+        PathBuf::from(SYNC_TEMP_DIR),
+        welcome.workdirs.clone(),
+    );
     let outcome = event_loop(
         &event_rx,
         &sender,
@@ -173,6 +182,7 @@ pub fn run() -> Result<()> {
         freezer.as_ref(),
         &welcome,
         &mut agents,
+        &mut sync,
     );
 
     // Every exit path thaws before unmounting or powering off (D9): a
@@ -199,6 +209,15 @@ pub fn run() -> Result<()> {
 /// The event loop recognizes the agent's pid among the reports.
 #[allow(unsafe_code)] // one waitpid(2) call, with its safety argument below
 fn reap_children(events: &Sender<Event>) {
+    /// Tells `children` the reaper is gone on every way out of the loop.
+    struct Stopped;
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            children::reaper_stopped();
+        }
+    }
+    children::reaper_started();
+    let _stopped = Stopped;
     loop {
         let mut status = 0;
         // SAFETY: waitpid(2) writes only to `status` and reads nothing else;
@@ -221,6 +240,11 @@ fn reap_children(events: &Sender<Event>) {
         let Ok(pid) = u32::try_from(pid) else {
             continue;
         };
+        // A child run through `children::output` (the sync's git) is
+        // waited on there, not by the event loop.
+        if children::deliver(pid, status) {
+            continue;
+        }
         // Report a signal death with the shell convention (128 + signal:
         // 137 for SIGKILL, which is how an OOM kill inside the VM shows
         // up) instead of a bare `exited`. A stopped/continued status cannot
@@ -246,6 +270,7 @@ fn event_loop(
     freezer: &dyn freeze::WorkFreezer,
     welcome: &WelcomeInfo,
     agents: &mut AgentTracker,
+    sync: &mut sync::SyncHandler,
 ) -> Result<()> {
     loop {
         let event = events
@@ -295,6 +320,9 @@ fn event_loop(
                     }
                 }
                 Message::PowerOff => return Ok(()),
+                message @ (Message::SyncBegin { .. }
+                | Message::SyncChunk { .. }
+                | Message::SyncEnd { .. }) => handle_sync(sync, message, sender)?,
                 Message::Status { .. } => {
                     sender.send(&Message::Status {
                         vm: VmState::Running,
@@ -329,6 +357,65 @@ fn event_loop(
             Event::ReadError(error) => bail!("channel error: {error}"),
         }
     }
+}
+
+/// Handles one sync frame. Every refusal is answered with `SyncFailed`;
+/// a complete bundle is applied on a worker thread, so git never stalls the
+/// channel reader (console output, freezes).
+fn handle_sync(
+    sync: &mut sync::SyncHandler,
+    message: Message,
+    sender: &ChannelSender<VsockStream>,
+) -> Result<()> {
+    let (id, accepted) = match message {
+        Message::SyncBegin {
+            id,
+            workdir,
+            sync_ref,
+            head,
+            wip,
+            bundle_len,
+        } => (
+            id,
+            sync.begin(id, &workdir, &sync_ref, head.as_deref(), &wip, bundle_len),
+        ),
+        Message::SyncChunk { id, data } => (id, sync.chunk(id, &data)),
+        Message::SyncEnd { id } => (
+            id,
+            sync.end(id).map(|mut job| {
+                let sender = sender.clone();
+                thread::spawn(move || {
+                    let id = job.id();
+                    let reply = match job.run() {
+                        sync::Outcome::Done => Message::SyncDone { id },
+                        sync::Outcome::Failed(failure) => Message::SyncFailed {
+                            id,
+                            kind: failure.kind,
+                            error: failure.message,
+                        },
+                    };
+                    // Release the job (its "sync in progress" flag and
+                    // bundle file) before replying: the host answers a
+                    // reply with the next `SyncBegin` (a retry or the next
+                    // repository), which must not find this job still
+                    // active.
+                    drop(job);
+                    let _ = sender.send(&reply);
+                });
+            }),
+        ),
+        // The only caller passes sync frames; anything else is ignored
+        // rather than panicking PID 1.
+        _ => return Ok(()),
+    };
+    if let Err(failure) = accepted {
+        sender.send(&Message::SyncFailed {
+            id,
+            kind: failure.kind,
+            error: failure.message,
+        })?;
+    }
+    Ok(())
 }
 
 fn handle_freeze(

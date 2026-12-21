@@ -14,12 +14,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 sluice-proto = { path = "../sluice-proto" }
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

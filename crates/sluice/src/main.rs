@@ -149,6 +149,9 @@ fn run(cli: Cli) -> Result<()> {
         CliCommand::Diff { name, path } => {
             print!("{}", commands::diff::run(&ctx, &name, path.as_deref())?);
         }
+        CliCommand::Sync(args) => {
+            print!("{}", commands::sync::run(&ctx, &args)?);
+        }
         CliCommand::Logs {
             name,
             follow,

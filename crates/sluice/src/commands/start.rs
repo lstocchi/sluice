@@ -187,11 +187,15 @@ pub fn run_supervisor(ctx: &Context, name: &str) -> Result<()> {
         egress: Box::new(FilterApi::new(egress_socket)),
         vmm: Box::new(ExternalVmm::from_env()),
         snapshotter: Box::new(crate::ext4kit::Ext4kitSnapshotter::new()),
+        capture: Box::new(crate::ext4kit::Ext4kitCapture::new()),
+        bundler: Box::new(crate::repo::GitBundler::new()),
+        rebaser: Box::new(crate::ext4kit::Ext4kitRebaser::new()),
         snapshot_settings: crate::supervisor::snapshot::Settings {
             host_timeout: Duration::from_millis(ctx.config.defaults.freeze_host_timeout_ms),
             guest_deadline: Duration::from_millis(ctx.config.defaults.freeze_guest_deadline_ms),
             retries: ctx.config.defaults.snapshot_retries,
         },
+        sync_timeout: Duration::from_millis(ctx.config.defaults.sync_timeout_ms),
     })
 }
 
@@ -303,10 +307,22 @@ mod tests {
     }
 
     #[test]
-    fn the_vmm_child_refuses_a_work_disk_without_tracking_data() {
+    fn the_vmm_child_refuses_a_sandbox_without_a_work_uuid() {
         let fixture = fixture_with_sandbox("demo");
+        // A state file that predates the recorded UUID, or one hand-edited
+        // to drop it, must fail before libkrun boots: the guest has to
+        // recognize the filesystem it formats.
+        let path = fixture.home.sandbox_toml("demo");
+        let text = fs::read_to_string(&path).unwrap();
+        let without = text
+            .lines()
+            .filter(|line| !line.starts_with("work_uuid"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, without).unwrap();
+
         let error = run_vmm(&fixture.ctx, "demo", false).unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("--track"), "{text}");
+        assert!(text.contains("work_uuid"), "{text}");
     }
 }

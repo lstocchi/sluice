@@ -50,6 +50,23 @@ pub enum Request {
     /// exited, or another client is already attached — it does not upgrade;
     /// the supervisor writes the error and closes the connection.
     Attach { cols: u16, rows: u16 },
+    /// Capture the host's working tree and make it the guest's `/work`,
+    /// restarting the review chain. `force` carries the sync on when the
+    /// pre-sync snapshot fails.
+    ///
+    /// `target` restricts the sync to the repository mapped at that guest
+    /// directory (a normalized `/work/...` path); `None` syncs every
+    /// repository mapped at its root. `commit` replaces the working-tree
+    /// capture with that host commit (a full id), so the guest is reset to
+    /// exactly it; it requires `target`.
+    ///
+    /// The supervisor owns the whole flow: the pre-sync snapshot, the
+    /// capture, the bundle, the guest round-trip and the tracking rebase.
+    Sync {
+        force: bool,
+        target: Option<String>,
+        commit: Option<String>,
+    },
 }
 
 /// One reply from the supervisor.
@@ -109,6 +126,16 @@ mod tests {
             Request::Attach {
                 cols: 120,
                 rows: 40,
+            },
+            Request::Sync {
+                force: true,
+                target: None,
+                commit: None,
+            },
+            Request::Sync {
+                force: false,
+                target: Some("/work/app".to_owned()),
+                commit: Some("a".repeat(40)),
             },
         ];
         for request in requests {

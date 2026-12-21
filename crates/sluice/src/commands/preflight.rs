@@ -3,8 +3,9 @@
 //!
 //! A check that cannot be answered before its step lands is reported as a
 //! warning with the reason, never as a silent pass. Failures are things
-//! the current commands need (git, ext4kit, a writable state root); they
-//! make the command exit non-zero.
+//! every command needs (git, the linked ext4kit API, a writable state
+//! root); they make the command exit non-zero. Nothing external is
+//! required: `images pull` imports through the same linked API.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -201,15 +202,13 @@ fn git_check() -> Check {
 }
 
 fn ext4kit_check(ctx: &Context) -> Check {
-    match (ctx.ext4kit.check(), ctx.images.check()) {
-        (Ok(()), Ok(())) => Check::new(
+    match ctx.ext4kit.check() {
+        Ok(()) => Check::new(
             "ext4kit",
             Status::Ok,
-            "create and OCI import are available (set SLUICE_EXT4KIT to override)",
+            "work disks, snapshots, syncs and base-image imports are linked in",
         ),
-        (Err(error), _) | (_, Err(error)) => {
-            Check::new("ext4kit", Status::Fail, format!("{error:#}"))
-        }
+        Err(error) => Check::new("ext4kit", Status::Fail, format!("{error:#}")),
     }
 }
 
@@ -404,6 +403,22 @@ mod tests {
         assert_eq!(check("images").status, Status::Ok);
         assert_eq!(check("sandboxes").status, Status::Ok);
         assert_eq!(check("ext4kit").status, Status::Ok);
+    }
+
+    #[test]
+    fn a_broken_image_importer_does_not_fail_preflight() {
+        // `images pull` checks the importer itself when it runs. Nothing
+        // else depends on it, so preflight must stay healthy.
+        let mut fixture = fixture();
+        fixture.ctx.images = Box::new(crate::ext4kit::FakeImagePuller::failing("offline"));
+        let report = run(&fixture.ctx);
+        let check = report
+            .checks()
+            .iter()
+            .find(|check| check.name == "ext4kit")
+            .unwrap();
+        assert_eq!(check.status, Status::Ok, "{}", check.detail);
+        assert!(report.is_healthy());
     }
 
     #[test]

@@ -360,7 +360,9 @@ mod tests {
             agent: "test".to_owned(),
             agent_tag: None,
             image: "example.invalid/test:1".to_owned(),
+            work_uuid: "0123456789abcdef0123456789abcdef".to_owned(),
             created_unix: 0,
+            include_ignored: false,
             resources: Resources {
                 cpu: 1,
                 mem_mib: 256,
