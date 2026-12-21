@@ -51,6 +51,12 @@ pub enum Server {
     /// (so the signal is not lost), and `None` means no status could be
     /// observed.
     Exit { code: Option<i32> },
+    /// The sandbox was stopped through `sluice stop`; the attach session is
+    /// over and this is not an error. The client ends cleanly, so a console
+    /// window opened by `start` closes instead of waiting on
+    /// `--hold-on-error`, which exists for failures the user did not ask
+    /// for.
+    Stopped,
     /// The channel or the VM went away.
     Error { message: String },
 }
@@ -87,6 +93,7 @@ mod tests {
             },
             Server::Exit { code: Some(0) },
             Server::Exit { code: None },
+            Server::Stopped,
             Server::Error {
                 message: "the VM stopped".to_owned(),
             },

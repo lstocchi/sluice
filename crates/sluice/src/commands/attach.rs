@@ -76,6 +76,10 @@ pub fn run(ctx: &Context, name: &str) -> Result<()> {
             "\r\n[agent exited with {}]",
             (*code).map_or_else(|| "no status".to_owned(), |code| format!("code {code}"))
         ),
+        // A deliberate `sluice stop` is not an error: exiting cleanly (and
+        // with status 0) lets a Windows console window opened by `start`
+        // close on its own instead of holding on `--hold-on-error`.
+        Ok(Outcome::Stopped) => eprintln!("\r\n[sandbox stopped]"),
         // Detaching shuts the socket down locally; Windows reports the
         // reader's aborted connection as an error rather than EOF.
         Ok(Outcome::Closed) | Err(_) if was_detached => {
@@ -183,6 +187,8 @@ fn spawn_resize(outgoing: Sender<Outgoing>, stop: Arc<AtomicBool>, initial: (u16
 #[derive(Debug)]
 enum Outcome {
     Exited(Option<i32>),
+    /// The sandbox was stopped through `sluice stop`.
+    Stopped,
     Closed,
 }
 
@@ -197,6 +203,7 @@ fn pump(reader: &mut impl Read, output: &mut impl std::io::Write) -> Result<Outc
                 output.flush().context("cannot flush the terminal")?;
             }
             Ok(Some(Server::Exit { code })) => return Ok(Outcome::Exited(code)),
+            Ok(Some(Server::Stopped)) => return Ok(Outcome::Stopped),
             Ok(Some(Server::Error { message })) => bail!("{message}"),
             Ok(None) => return Ok(Outcome::Closed),
             Err(error) => return Err(error).context("cannot read the agent console"),
@@ -249,6 +256,11 @@ mod tests {
         let outcome = pump(&mut wire.as_slice(), &mut output).unwrap();
         assert!(matches!(outcome, Outcome::Exited(Some(3))));
         assert_eq!(output, b"hello");
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &Server::Stopped).unwrap();
+        let outcome = pump(&mut wire.as_slice(), &mut Vec::new()).unwrap();
+        assert!(matches!(outcome, Outcome::Stopped));
 
         let mut wire = Vec::new();
         write_frame(
