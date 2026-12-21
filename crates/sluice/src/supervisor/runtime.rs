@@ -422,10 +422,18 @@ impl Session<'_> {
     fn respond(&mut self, request: Request, stream: &mut UnixStream) -> Option<(Response, bool)> {
         match request {
             Request::Status => Some((Response::Status(self.status()), false)),
-            Request::Stop => Some((
-                Response::ok(format!("stopped sandbox '{}'", self.sandbox.name)),
-                true,
-            )),
+            // End the attached console with `Stopped`, not an error, so a
+            // window opened by `start` closes on its own instead of waiting
+            // on `--hold-on-error` (which exists for failures the user did
+            // not ask for). `shutdown` below then finds the slot already
+            // taken and cannot overwrite the terminal frame.
+            Request::Stop => {
+                self.end_attach(AttachServer::Stopped);
+                Some((
+                    Response::ok(format!("stopped sandbox '{}'", self.sandbox.name)),
+                    true,
+                ))
+            }
             Request::Snapshot(options) => self.start_snapshot(&options, stream),
             Request::EgressList => {
                 // With filtering off there is no filter to ask, and a
@@ -1076,9 +1084,10 @@ impl Session<'_> {
     /// removes the PID file and socket. Idempotent: a second call finds
     /// nothing left to do.
     fn shutdown(&mut self) {
-        // `sluice stop` (or a fatal supervisor error) takes the VM away;
-        // say that, rather than reporting an exit status that was never
-        // observed.
+        // A fatal supervisor error takes the VM away without a `Stop`
+        // request (a `Stop` already ended its attach session with
+        // `Stopped`); say that, rather than reporting an exit status that
+        // was never observed.
         self.end_attach(AttachServer::Error {
             message: "the sandbox was stopped".to_owned(),
         });
@@ -1801,6 +1810,37 @@ mod tests {
 
         let reply = client::stop(&harness.socket).unwrap();
         assert!(matches!(reply, Response::Ok { .. }));
+        harness.handle.join().unwrap().unwrap();
+        guest.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_ends_an_attached_client_with_stopped_rather_than_an_error() {
+        let harness = start();
+        let guest = harness.guest_connects();
+
+        // Attach a console, as `sluice start` does on Windows.
+        let stream =
+            crate::supervisor::socket::connect(&harness.socket, Duration::from_secs(5)).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_frame(&mut writer, &Request::Attach { cols: 80, rows: 24 }).unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(matches!(
+            read_frame::<Response>(&mut reader).unwrap(),
+            Some(Response::Ok { .. })
+        ));
+
+        let reply = client::stop(&harness.socket).unwrap();
+        assert!(matches!(reply, Response::Ok { .. }));
+
+        // The session's last frame is `Stopped`, so the client ends cleanly
+        // instead of holding its console window open on an error.
+        let mut last = None;
+        while let Some(frame) = read_frame::<AttachServer>(&mut reader).unwrap() {
+            last = Some(frame);
+        }
+        assert_eq!(last, Some(AttachServer::Stopped));
+
         harness.handle.join().unwrap().unwrap();
         guest.join().unwrap();
     }
