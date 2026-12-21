@@ -86,6 +86,8 @@ only falls back to the registry. Run `sluice preflight` to see what is
 available. Its warnings name the step that will use each missing piece;
 only failures block the commands that exist today.
 
+blablabla
+
 ## Build and test
 
 ```sh

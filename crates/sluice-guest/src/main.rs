@@ -9,6 +9,8 @@
 #[cfg(any(test, target_os = "linux"))]
 mod channel;
 #[cfg(any(test, target_os = "linux"))]
+mod children;
+#[cfg(any(test, target_os = "linux"))]
 mod cmdline;
 #[cfg(any(test, target_os = "linux"))]
 mod credentials;

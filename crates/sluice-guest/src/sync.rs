@@ -472,7 +472,7 @@ fn harden(command: &mut Command) {
 fn harden(_command: &mut Command) {}
 
 fn run(command: &mut Command, what: &str) -> Result<Vec<u8>> {
-    let output = command.output().map_err(|error| {
+    let output = crate::children::output(command).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Failure::git("git is not installed in the agent image")
         } else {
@@ -489,7 +489,7 @@ fn run(command: &mut Command, what: &str) -> Result<Vec<u8>> {
 /// other git failure, because the host retries those once with a full
 /// bundle.
 fn run_fetch(command: &mut Command) -> Result<()> {
-    let output = command.output().map_err(|error| {
+    let output = crate::children::output(command).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Failure::git("git is not installed in the agent image")
         } else {

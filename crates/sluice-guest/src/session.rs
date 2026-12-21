@@ -18,7 +18,7 @@ use sluice_proto::{AgentState, GuestMode, Message, VmState, WORK_MOUNT_POINT};
 
 use crate::channel::{Connection, Sender as ChannelSender, VsockStream, WelcomeInfo, handshake};
 use crate::cmdline::GuestConfig;
-use crate::{agent, credentials, freeze, init, mount, network, paths, sync};
+use crate::{agent, children, credentials, freeze, init, mount, network, paths, sync};
 
 enum Event {
     Host(Message),
@@ -209,6 +209,15 @@ pub fn run() -> Result<()> {
 /// The event loop recognizes the agent's pid among the reports.
 #[allow(unsafe_code)] // one waitpid(2) call, with its safety argument below
 fn reap_children(events: &Sender<Event>) {
+    /// Tells `children` the reaper is gone on every way out of the loop.
+    struct Stopped;
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            children::reaper_stopped();
+        }
+    }
+    children::reaper_started();
+    let _stopped = Stopped;
     loop {
         let mut status = 0;
         // SAFETY: waitpid(2) writes only to `status` and reads nothing else;
@@ -231,6 +240,11 @@ fn reap_children(events: &Sender<Event>) {
         let Ok(pid) = u32::try_from(pid) else {
             continue;
         };
+        // A child run through `children::output` (the sync's git) is
+        // waited on there, not by the event loop.
+        if children::deliver(pid, status) {
+            continue;
+        }
         // Report a signal death with the shell convention (128 + signal:
         // 137 for SIGKILL, which is how an OOM kill inside the VM shows
         // up) instead of a bare `exited`. A stopped/continued status cannot
